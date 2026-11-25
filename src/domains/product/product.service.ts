@@ -883,6 +883,23 @@ export class ProductService {
     if (idsArray.some((id) => !ownedIds.has(id))) {
       throw new HttpException('Proxy does not belong to order', 403);
     }
+    let providerOrderIds: string[] = [];
+    if (data.type === 'ipv6') {
+      if (idsArray.length !== orderItems.length) {
+        throw new HttpException(
+          'IPv6 renewal requires all proxies in the order',
+          400,
+        );
+      }
+      providerOrderIds = [
+        ...new Set(
+          orderItems.map((item) => String(item.order_id ?? '').trim()),
+        ),
+      ];
+      if (providerOrderIds.some((id) => !id)) {
+        throw new HttpException('Unable to verify provider order IDs', 503);
+      }
+    }
     const user = await this.prisma.user.findUnique({
       where: { id: order.userId },
     });
@@ -972,7 +989,9 @@ export class ProductService {
     let response;
     try {
       response = await this.proxySeller.post(`/prolong/make/${data.type}`, {
-        ids: idsArray,
+        ...(data.type === 'ipv6'
+          ? { orderIds: providerOrderIds }
+          : { ids: idsArray }),
         periodId: data.periodId,
         paymentId: 'balance',
       });

@@ -77,7 +77,14 @@ describe('balance guards preserve resident reservations', () => {
       jest.spyOn(service, 'getActiveProxyList').mockResolvedValue({
         status: 'success',
         data: {
-          items: [{ id: 'proxy-1', orderId: 'order', date_end: '26.10.2026' }],
+          items: [
+            {
+              id: 'proxy-1',
+              order_id: 'provider-order',
+              orderId: 'order',
+              date_end: '26.10.2026',
+            },
+          ],
         },
       } as any);
       (service as any).proxySeller = {

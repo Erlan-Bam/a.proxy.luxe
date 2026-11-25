@@ -390,6 +390,155 @@ describe('Proxy-Seller v2 purchase contract', () => {
     });
   });
 
+  it('renews a complete IPv6 order using its provider order ID', async () => {
+    const prisma = {
+      order: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'local-order',
+          userId: 'customer',
+          type: 'ipv6',
+          end_date: '25.11.2026',
+          quantity: 2,
+        }),
+        update: jest.fn().mockResolvedValue({}),
+        create: jest.fn().mockResolvedValue({ id: 'renewal' }),
+      },
+      user: {
+        findUnique: jest.fn().mockResolvedValue({ balance: 1 }),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+      },
+      proxyRenewalAttempt: {
+        findFirst: jest.fn().mockResolvedValue(null),
+        create: jest.fn().mockResolvedValue({ id: 'attempt' }),
+        update: jest.fn().mockResolvedValue({}),
+      },
+      $transaction: jest.fn(async (callback) => callback(prisma)),
+    };
+    const service = new ProductService(new ConfigService(), prisma as any);
+    jest
+      .spyOn(service, 'getActiveProxyList')
+      .mockResolvedValueOnce({
+        status: 'success',
+        data: {
+          items: [
+            {
+              id: 'ip-1',
+              order_id: 'provider-order',
+              orderId: 'local-order',
+              date_end: '25.11.2026',
+            },
+            {
+              id: 'ip-2',
+              order_id: 'provider-order',
+              orderId: 'local-order',
+              date_end: '25.11.2026',
+            },
+          ],
+        },
+      } as any)
+      .mockResolvedValue({
+        status: 'success',
+        data: {
+          items: [
+            {
+              id: 'ip-1',
+              order_id: 'provider-order',
+              orderId: 'local-order',
+              date_end: '25.12.2026',
+            },
+            {
+              id: 'ip-2',
+              order_id: 'provider-order',
+              orderId: 'local-order',
+              date_end: '25.12.2026',
+            },
+          ],
+        },
+      } as any);
+    const api = (service as any).proxySeller;
+    api.post = jest.fn().mockResolvedValue({
+      data: { status: 'success', data: { orderId: 'provider-renewal' } },
+    });
+
+    await service.prolongProxy({
+      orderId: 'local-order',
+      type: 'ipv6',
+      id: ['ip-1', 'ip-2'],
+      periodId: '1m',
+      user: { id: 'customer' },
+    } as any);
+
+    expect(api.post).toHaveBeenCalledWith('/prolong/make/ipv6', {
+      orderIds: ['provider-order'],
+      periodId: '1m',
+      paymentId: 'balance',
+    });
+    expect(prisma.user.updateMany).toHaveBeenCalledWith({
+      where: { id: 'customer', balance: { gte: 0.16 } },
+      data: { balance: { decrement: 0.16 } },
+    });
+  });
+
+  it('rejects a partial IPv6 order before charging or contacting the provider', async () => {
+    const prisma = {
+      order: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'local-order',
+          userId: 'customer',
+          type: 'ipv6',
+          end_date: '25.11.2026',
+        }),
+      },
+      user: {
+        findUnique: jest.fn().mockResolvedValue({ balance: 1 }),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+        update: jest.fn().mockResolvedValue({}),
+      },
+      proxyRenewalAttempt: {
+        findFirst: jest.fn().mockResolvedValue(null),
+        create: jest.fn().mockResolvedValue({ id: 'attempt' }),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+      },
+      $transaction: jest.fn(async (callback) => callback(prisma)),
+    };
+    const service = new ProductService(new ConfigService(), prisma as any);
+    jest.spyOn(service, 'getActiveProxyList').mockResolvedValue({
+      status: 'success',
+      data: {
+        items: [
+          {
+            id: 'ip-1',
+            order_id: 'provider-order',
+            orderId: 'local-order',
+            date_end: '25.11.2026',
+          },
+          {
+            id: 'ip-2',
+            order_id: 'provider-order',
+            orderId: 'local-order',
+            date_end: '25.11.2026',
+          },
+        ],
+      },
+    } as any);
+    const api = (service as any).proxySeller;
+    api.post = jest.fn().mockResolvedValue({
+      data: { status: 'error', errors: [{ message: 'partial selection' }] },
+    });
+
+    await expect(
+      service.prolongProxy({
+        orderId: 'local-order',
+        type: 'ipv6',
+        id: ['ip-1'],
+        periodId: '1m',
+        user: { id: 'customer' },
+      } as any),
+    ).rejects.toMatchObject({ status: 400 });
+    expect(prisma.user.updateMany).not.toHaveBeenCalled();
+    expect(api.post).not.toHaveBeenCalled();
+  });
+
   it('rejects addresses from another order before charging or contacting provider', async () => {
     const prisma = {
       order: {

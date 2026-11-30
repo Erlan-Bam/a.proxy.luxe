@@ -1,7 +1,7 @@
 import { HttpException, Injectable } from '@nestjs/common';
 import { PrismaService } from '../shared/prisma.service';
 import * as nodemailer from 'nodemailer';
-import { PaymentStatus, Prisma, User, UserType } from '@prisma/client';
+import { PaymentStatus, Prisma, Proxy, User, UserType } from '@prisma/client';
 import { AddBalanceDTO } from './dto/add-balance.dto';
 import { RemoveBalanceDTO } from './dto/remove-balance.dto';
 import { Decimal } from '@prisma/client/runtime/library';
@@ -13,10 +13,7 @@ import { AddAuthDto } from './dto/add-auth.dto';
 import { ProductService } from '../../product/product.service';
 import { PayoutPartner } from './dto/payout-partner.dto';
 import axios from 'axios';
-import {
-  EMAIL_LOGO_CID,
-  getEmailLogoAttachment,
-} from '../shared/email-assets';
+import { EMAIL_LOGO_CID, getEmailLogoAttachment } from '../shared/email-assets';
 
 @Injectable()
 export class UserService {
@@ -432,17 +429,36 @@ export class UserService {
       1,
     );
 
-    const [referrals, allTransactions, payout, user] =
+    const [referrals, allTransactions, payouts, user] =
       await this.prisma.$transaction([
-        this.prisma.referral.findMany({ where: { partnerId: userId } }),
+        this.prisma.referral.findMany({
+          where: { partnerId: userId },
+          orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+          include: {
+            user: {
+              select: {
+                orders: {
+                  where: { status: 'PAID' },
+                  orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+                  select: {
+                    id: true, createdAt: true, totalPrice: true,
+                    orderId: true, orderNumber: true, partnerId: true,
+                    partnerCommission: true, partnerCommissionRecordedAt: true,
+                  },
+                },
+              },
+            },
+          },
+        }),
         this.prisma.partnerTransaction.findMany({
           where: { partnerId: userId },
         }),
-        this.prisma.partnerPayoutRequest.findFirst({
+        this.prisma.partnerPayoutRequest.findMany({
           where: { partnerId: userId },
+          orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
         }),
-        this.prisma.user.findUnique({ where: { id: userId } }),
-      ]);
+        this.prisma.user.findUnique({ where: { id: userId }, select: { id: true } }),
+      ], { isolationLevel: 'RepeatableRead' });
 
     if (!user) {
       throw new HttpException('User not found', 404);
@@ -460,13 +476,49 @@ export class UserService {
       new Decimal(0),
     );
 
+    const paidOut = payouts.reduce(
+      (sum, payout) => payout.status === 'PAID' ? sum.plus(payout.amount) : sum,
+      new Decimal(0),
+    );
     return {
-      referrals,
+      referrals: referrals.map(({ user: referredUser, ...referral }) => {
+        // Legacy resident renewals can leave two local rows for one provider purchase.
+        const purchases = new Map<string, (typeof referredUser.orders)[number]>();
+        for (const order of referredUser.orders) {
+          const purchaseDate = order.partnerCommissionRecordedAt ?? order.createdAt;
+          if (purchaseDate < referral.createdAt) continue;
+          const key = order.orderNumber ? `number:${order.orderNumber}`
+            : order.orderId ? `provider:${order.orderId}` : `local:${order.id}`;
+          const previous = purchases.get(key);
+          if (!previous || (!previous.partnerCommissionRecordedAt && order.partnerCommissionRecordedAt)) {
+            purchases.set(key, order);
+          }
+        }
+        let purchasesTotal = new Decimal(0);
+        let commission = new Decimal(0);
+        let commissionComplete = true;
+        for (const order of purchases.values()) {
+          purchasesTotal = purchasesTotal.plus(order.totalPrice);
+          if (!order.partnerCommissionRecordedAt || order.partnerCommission === null) {
+            if (!order.totalPrice.isZero()) commissionComplete = false;
+          } else if (order.partnerId === userId) {
+            commission = commission.plus(order.partnerCommission);
+          }
+        }
+        return {
+          ...referral,
+          purchasesCount: purchases.size,
+          purchasesTotal: purchasesTotal.toFixed(),
+          commissionAmount: commissionComplete ? commission.toFixed() : null,
+          recordedCommission: commission.toFixed(),
+          commissionComplete,
+        };
+      }),
       transactions: allTransactions,
-      payout,
-      earnedLastMonth,
-      availableBalance,
-      allTimeEarn: user.totalPartnerEarn,
+      payout: payouts[0] ?? null,
+      earnedLastMonth: earnedLastMonth.toFixed(),
+      availableBalance: availableBalance.toFixed(),
+      allTimeEarn: availableBalance.plus(paidOut).toFixed(),
     };
   }
 
@@ -536,10 +588,16 @@ export class UserService {
 
     amount = Math.min(amount, currentBalance);
 
-    return await this.prisma.user.update({
-      where: { email: email },
+    const debit = await this.prisma.user.updateMany({
+      where: { email, balance: { gte: amount } },
       data: { balance: { decrement: amount } },
     });
+    if (debit.count !== 1)
+      throw new HttpException(
+        'Balance changed; refresh before removing funds',
+        409,
+      );
+    return this.prisma.user.findUnique({ where: { email } });
   }
 
   async banUser(data: BanUserDTO) {
@@ -1113,24 +1171,90 @@ export class UserService {
     return await this.prisma.currency.findUnique({ where: { name: 'rub' } });
   }
 
-  private async getOwnedProviderOrder(userId: string, orderId: string) {
+  private async getOwnedIpAuthorizationOrder(
+    userId: string,
+    orderId: string,
+    providerProxyId?: string,
+  ) {
     const order = await this.prisma.order.findFirst({
       where: { id: orderId, userId, status: PaymentStatus.PAID },
-      select: { id: true, proxySellerId: true },
+      select: {
+        id: true,
+        type: true,
+        orderNumber: true,
+        proxySellerId: true,
+      },
     });
     if (!order) {
       throw new HttpException('Order not found', 404);
     }
-    if (!order.proxySellerId) {
-      throw new HttpException('Order has no provider identifier', 400);
+
+    const supportedTypes: Proxy[] = [Proxy.ipv6, Proxy.isp, Proxy.resident];
+    if (!supportedTypes.includes(order.type)) {
+      throw new HttpException(
+        'IP authorization is not supported for this proxy type',
+        400,
+      );
     }
-    return { id: order.id, proxySellerId: order.proxySellerId };
+
+    let orderNumber = order.orderNumber;
+    const staticProxyType =
+      order.type === Proxy.isp || order.type === Proxy.ipv6
+        ? order.type
+        : null;
+
+    if (staticProxyType && !providerProxyId) {
+      throw new HttpException('Provider proxy ID is required', 400);
+    }
+
+    if (staticProxyType) {
+      if (!order.proxySellerId) {
+        throw new HttpException('Order has no provider identifier', 400);
+      }
+
+      orderNumber = await this.productService.findOrderNumber(
+        staticProxyType,
+        order.proxySellerId,
+        providerProxyId as string,
+      );
+      if (!orderNumber) {
+        throw new HttpException('Proxy not found in this order', 404);
+      }
+    }
+
+    if (!orderNumber) {
+      throw new HttpException('Order has no provider order number', 400);
+    }
+
+    return { id: order.id, orderNumber };
   }
 
-  async getIpAuthorizations(userId: string, orderId: string) {
-    const order = await this.getOwnedProviderOrder(userId, orderId);
+  async createIpAuthorization(
+    userId: string,
+    orderId: string,
+    ip: string,
+    providerProxyId?: string,
+  ) {
+    const order = await this.getOwnedIpAuthorizationOrder(
+      userId,
+      orderId,
+      providerProxyId,
+    );
+    return this.productService.createIpAuthorization(order.orderNumber, ip);
+  }
+
+  async getIpAuthorizations(
+    userId: string,
+    orderId: string,
+    providerProxyId?: string,
+  ) {
+    const order = await this.getOwnedIpAuthorizationOrder(
+      userId,
+      orderId,
+      providerProxyId,
+    );
     const items = await this.productService.getIpAuthorizations(
-      order.proxySellerId,
+      order.orderNumber,
     );
     return { items };
   }
@@ -1139,10 +1263,15 @@ export class UserService {
     userId: string,
     orderId: string,
     authorizationId: string,
+    providerProxyId?: string,
   ) {
-    const order = await this.getOwnedProviderOrder(userId, orderId);
+    const order = await this.getOwnedIpAuthorizationOrder(
+      userId,
+      orderId,
+      providerProxyId,
+    );
     const items = await this.productService.getIpAuthorizations(
-      order.proxySellerId,
+      order.orderNumber,
     );
     if (!items.some((item) => item.id === authorizationId)) {
       throw new HttpException('IP authorization not found', 404);

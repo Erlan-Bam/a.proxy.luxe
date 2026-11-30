@@ -1,10 +1,11 @@
 import { HttpException, Injectable } from '@nestjs/common';
-import axios, { Axios, AxiosResponse } from 'axios';
+import { createHash } from 'node:crypto';
+import axios, { Axios } from 'axios';
 import { ConfigService } from '@nestjs/config';
 import {
-  ReferenceResponse,
-  ReferenceSingleResponse,
-} from './dto/reference.response';
+  ResidentProvisioner,
+  ResidentCheckpoint,
+} from './resident-provisioner';
 import {
   ResponseCalcDTO,
   ResponseErrorDTO,
@@ -13,7 +14,7 @@ import {
 } from './rdo/response.dto';
 import { CalcRequestDTO, CalcResidentRequestDTO } from './dto/request.dto';
 import { ActiveProxy, ActiveProxyType } from './rdo/get-active-proxy.rdo';
-import { Proxy } from '@prisma/client';
+import { Proxy, Prisma } from '@prisma/client';
 import { OrderInfo } from './dto/order.dto';
 import { PrismaService } from '../v1/shared/prisma.service';
 import geoReference = require('../../data/geo.json');
@@ -23,18 +24,109 @@ import { Decimal } from '@prisma/client/runtime/library';
 import { UpdateResident } from './dto/update-resident.dto';
 import { ProlongResidentDto } from './dto/prolong-resident.dto';
 import { IpAuthorizationRdo } from './rdo/ip-authorization.rdo';
+import { productReferenceFallback } from './product-reference-fallback';
+import { ProviderOrderRejectedException } from './provider-order-rejected.exception';
+import {
+  ProviderReadCache,
+  ProviderReadCachePolicy,
+} from './provider-read-cache';
+
+const PROVIDER_LIST_CACHE: ProviderReadCachePolicy = {
+  ttlMs: 20 * 1000,
+  staleIfErrorMs: 2 * 60 * 1000,
+  retryAfterErrorMs: 30 * 1000,
+};
+const PROVIDER_AUTH_CACHE: ProviderReadCachePolicy = {
+  ttlMs: 15 * 1000,
+  staleIfErrorMs: 60 * 1000,
+  retryAfterErrorMs: 30 * 1000,
+};
+
+function parseProxyExpiry(value: unknown): Date | null {
+  if (typeof value !== 'string') return null;
+  const european = /^(\d{2})\.(\d{2})\.(\d{4})/.exec(value);
+  const iso = /^(\d{4})-(\d{2})-(\d{2})/.exec(value);
+  if (!european && !iso) return null;
+  const year = Number(european?.[3] ?? iso?.[1]);
+  const month = Number(european?.[2] ?? iso?.[2]);
+  const day = Number(european?.[1] ?? iso?.[3]);
+  const date = new Date(Date.UTC(year, month - 1, day));
+  return date.getUTCFullYear() === year &&
+    date.getUTCMonth() === month - 1 &&
+    date.getUTCDate() === day
+    ? date
+    : null;
+}
+
+function addProxyMonths(date: Date, months: number): Date {
+  const first = new Date(
+    Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + months, 1),
+  );
+  const lastDay = new Date(
+    Date.UTC(first.getUTCFullYear(), first.getUTCMonth() + 1, 0),
+  ).getUTCDate();
+  first.setUTCDate(Math.min(date.getUTCDate(), lastDay));
+  return first;
+}
+
+function formatProxyExpiry(date: Date): string {
+  return `${String(date.getUTCDate()).padStart(2, '0')}.${String(date.getUTCMonth() + 1).padStart(2, '0')}.${date.getUTCFullYear()}`;
+}
 
 @Injectable()
 export class ProductService {
   private readonly proxySeller: Axios;
+  private readonly providerReadCache = new ProviderReadCache();
 
   constructor(
     private readonly configService: ConfigService,
     private prisma: PrismaService,
   ) {
+    const providerApiKey = configService.get<string>('PROXY_SELLER');
+    const providerApiRoot = 'https://proxy-seller.com/personal/api';
     this.proxySeller = axios.create({
-      baseURL: `https://proxy-seller.com/personal/api/v1/${configService.get<string>('PROXY_SELLER')}`,
+      baseURL: `${providerApiRoot}/v2/${providerApiKey}`,
     });
+  }
+
+  private getProviderData<T extends { status?: string }>(
+    path: string,
+    policy: ProviderReadCachePolicy,
+  ): Promise<T> {
+    return this.providerReadCache.get(
+      path,
+      policy,
+      async () => {
+        try {
+          return (await this.proxySeller.get(path)).data as T;
+        } catch (error) {
+          if (axios.isAxiosError(error) && error.response?.status === 403) {
+            this.invalidateProviderReads(path);
+          }
+          throw error;
+        }
+      },
+      (data) => this.isProviderReadCacheable(path, data),
+    );
+  }
+
+  private isProviderReadCacheable(
+    path: string,
+    response: { status?: string; data?: unknown },
+  ): boolean {
+    if (response?.status !== 'success') return false;
+    if (path.startsWith('/proxy/list/')) {
+      return (
+        typeof response.data === 'object' &&
+        response.data !== null &&
+        Array.isArray((response.data as { items?: unknown }).items)
+      );
+    }
+    return Array.isArray(response.data);
+  }
+
+  private invalidateProviderReads(...prefixes: string[]): void {
+    this.providerReadCache.invalidate(...prefixes);
   }
 
   async addAuth(userId: string, orderNumber: string, ip: string) {
@@ -66,7 +158,10 @@ export class ProductService {
         );
         const proxyLists = await Promise.allSettled(
           ['isp', 'ipv6'].map((type) =>
-            this.proxySeller.get(`/proxy/list/${type}`),
+            this.getProviderData<any>(
+              `/proxy/list/${type}`,
+              PROVIDER_LIST_CACHE,
+            ),
           ),
         );
 
@@ -74,12 +169,12 @@ export class ProductService {
         for (const result of proxyLists) {
           if (
             result.status !== 'fulfilled' ||
-            result.value.data?.status !== 'success'
+            result.value?.status !== 'success'
           ) {
             continue;
           }
 
-          const matchingProxy = result.value.data?.data?.items?.find(
+          const matchingProxy = result.value?.data?.items?.find(
             (item) =>
               item.order_number === orderNumber &&
               ownedOrderIds.has(String(item.order_id)),
@@ -103,6 +198,18 @@ export class ProductService {
         });
       }
 
+      return this.createIpAuthorization(orderNumber, ip);
+    } catch (error) {
+      if (error instanceof HttpException) {
+        throw error;
+      }
+
+      throw new HttpException('Failed to create IP authorization', 502);
+    }
+  }
+
+  async createIpAuthorization(orderNumber: string, ip: string) {
+    try {
       const response = await this.proxySeller.post('/auth/add/ip', {
         orderNumber,
         ip,
@@ -115,6 +222,8 @@ export class ProductService {
           400,
         );
       }
+
+      this.invalidateProviderReads('/auth/list', '/proxy/list/');
 
       return {
         status: 'success',
@@ -129,21 +238,51 @@ export class ProductService {
     }
   }
 
-  async getIpAuthorizations(
+  async findOrderNumber(
+    type: 'isp' | 'ipv6',
     providerOrderId: string,
+    providerProxyId: string,
+  ): Promise<string | null> {
+    const response = await this.getProviderData<any>(
+      `/proxy/list/${type}`,
+      PROVIDER_LIST_CACHE,
+    );
+    if (response?.status !== 'success') {
+      throw new HttpException('Unable to resolve provider order number', 502);
+    }
+
+    const items = response?.data?.items;
+    if (!Array.isArray(items)) {
+      return null;
+    }
+
+    const proxy = items.find((item: any) => {
+      const belongsToOrder = String(item.order_id) === String(providerOrderId);
+      const isSelectedProxy = String(item.id) === String(providerProxyId);
+
+      return belongsToOrder && isSelectedProxy;
+    });
+    return typeof proxy?.order_number === 'string' ? proxy.order_number : null;
+  }
+
+  async getIpAuthorizations(
+    orderNumber: string,
   ): Promise<IpAuthorizationRdo[]> {
-    const response = await this.proxySeller.get('/auth/list');
-    if (response.data?.status !== 'success') {
+    const response = await this.getProviderData<any>(
+      '/auth/list',
+      PROVIDER_AUTH_CACHE,
+    );
+    if (response?.status !== 'success') {
       throw new HttpException('Unable to load IP authorizations', 502);
     }
 
-    const items = Array.isArray(response.data.data) ? response.data.data : [];
+    const items = Array.isArray(response.data) ? response.data : [];
     return items
       .filter(
         (item: any) =>
           typeof item.ip === 'string' &&
           item.ip.length > 0 &&
-          String(item.orderNumber || '').split('_')[0] === providerOrderId,
+          String(item.orderNumber || '') === orderNumber,
       )
       .map((item: any) => ({
         id: String(item.id),
@@ -163,525 +302,13 @@ export class ProductService {
     ) {
       throw new HttpException('Unable to delete IP authorization', 502);
     }
+    this.invalidateProviderReads('/auth/list', '/proxy/list/');
   }
 
   async getProductReference(): Promise<
     ResponseReferenceDTO | ResponseErrorDTO
   > {
-    const response: AxiosResponse<ReferenceResponse> =
-      await this.proxySeller.get('/reference/list');
-
-    const reference = response.data;
-
-    if (!reference.data) {
-      return {
-        status: 'error',
-        message: 'Error accessing the service. Repeat the request later!',
-      };
-    }
-
-    return {
-      status: 'success',
-      isp: {
-        country: [
-          {
-            id: 3758,
-            name: 'USA',
-            alpha3: 'USA',
-          },
-          {
-            id: 4479,
-            name: 'Poland',
-            alpha3: 'POL',
-          },
-          {
-            id: 4480,
-            name: 'Netherlands',
-            alpha3: 'NLD',
-          },
-          {
-            id: 5236,
-            name: 'Brazil',
-            alpha3: 'BRA',
-          },
-          {
-            id: 5389,
-            name: 'Latvia',
-            alpha3: 'LVA',
-          },
-          {
-            id: 6269,
-            name: 'France',
-            alpha3: 'FRA',
-          },
-          {
-            id: 6271,
-            name: 'Romania',
-            alpha3: 'ROU',
-          },
-          {
-            id: 6272,
-            name: 'Canada',
-            alpha3: 'CAN',
-          },
-          {
-            id: 6911,
-            name: 'Norway',
-            alpha3: 'NOR',
-          },
-          {
-            id: 6963,
-            name: 'Austria',
-            alpha3: 'AUT',
-          },
-          {
-            id: 7738,
-            name: 'England',
-            alpha3: 'GBR',
-          },
-          {
-            id: 7894,
-            name: 'Ukraine',
-            alpha3: 'UKR',
-          },
-          {
-            id: 7952,
-            name: 'Turkey',
-            alpha3: 'TUR',
-          },
-          {
-            id: 7953,
-            name: 'Japan',
-            alpha3: 'JPN',
-          },
-          {
-            id: 7954,
-            name: 'Israel',
-            alpha3: 'ISR',
-          },
-          {
-            id: 8658,
-            name: 'Taiwan',
-            alpha3: 'TWN',
-          },
-          {
-            id: 8659,
-            name: 'South Korea',
-            alpha3: 'KOR',
-          },
-          {
-            id: 9767,
-            name: 'Germany',
-            alpha3: 'DEU',
-          },
-          {
-            id: 10257,
-            name: 'Singapore',
-            alpha3: 'SGP',
-          },
-          {
-            id: 11674,
-            name: 'Hong Kong',
-            alpha3: 'HKN',
-          },
-          {
-            id: 12245,
-            name: 'Thailand',
-            alpha3: 'THA',
-          },
-          {
-            id: 15701,
-            name: 'Italy',
-            alpha3: 'ITA',
-          },
-        ],
-        period: [
-          {
-            id: '1w',
-            name: '1 week',
-          },
-          {
-            id: '2w',
-            name: '2 weeks',
-          },
-          {
-            id: '1m',
-            name: '1 month',
-          },
-          {
-            id: '2m',
-            name: '2 months',
-          },
-          {
-            id: '3m',
-            name: '3 months',
-          },
-          {
-            id: '6m',
-            name: '6 months',
-          },
-          {
-            id: '9m',
-            name: '9 months',
-          },
-          {
-            id: '12m',
-            name: '12 months',
-          },
-        ],
-        targets: [
-          {
-            sectionId: 21,
-            name: 'Gaming',
-          },
-          {
-            sectionId: 13,
-            name: 'Social media',
-          },
-          {
-            sectionId: 40,
-            name: 'For Game bots',
-          },
-          {
-            sectionId: 79,
-            name: 'Online Marketplaces',
-          },
-          {
-            sectionId: 39,
-            name: 'For Web scraping',
-          },
-          {
-            sectionId: 8,
-            name: 'Other purposes',
-          },
-          {
-            sectionId: 78,
-            name: 'Sneaker websites',
-          },
-          {
-            sectionId: 86,
-            name: 'For Sneaker bots',
-          },
-          {
-            sectionId: 32,
-            name: 'For Instagram',
-          },
-          {
-            sectionId: 41,
-            name: 'For other program',
-          },
-          {
-            sectionId: 7,
-            name: 'Web Scraping',
-          },
-        ],
-      },
-      ipv6: {
-        country: [
-          {
-            id: 610,
-            name: 'Proxy of Germany',
-            alpha3: 'DEU',
-          },
-          {
-            id: 611,
-            name: 'Proxy of France',
-            alpha3: 'FRA',
-          },
-          {
-            id: 612,
-            name: 'Proxy of Netherlands',
-            alpha3: 'NLD',
-          },
-          {
-            id: 613,
-            name: 'Proxy of Canada',
-            alpha3: 'CAN',
-          },
-          {
-            id: 785,
-            name: 'Proxy of US',
-            alpha3: 'USA',
-          },
-          {
-            id: 1263,
-            name: 'Proxy of England',
-            alpha3: 'GBR',
-          },
-          {
-            id: 1292,
-            name: 'Proxy of Australia',
-            alpha3: 'AUS',
-          },
-          {
-            id: 2060,
-            name: 'Proxy of Spain',
-            alpha3: 'ESP',
-          },
-          {
-            id: 3910,
-            name: 'Proxy of Czech',
-            alpha3: 'CZE',
-          },
-          {
-            id: 4432,
-            name: 'Proxy of Turkey',
-            alpha3: 'TUR',
-          },
-          {
-            id: 4433,
-            name: 'Proxy of Romania',
-            alpha3: 'ROU',
-          },
-          {
-            id: 4477,
-            name: 'Proxy of Singapore',
-            alpha3: 'SGP',
-          },
-          {
-            id: 4546,
-            name: 'Proxy of Japan',
-            alpha3: 'JPN',
-          },
-          {
-            id: 4650,
-            name: 'Proxy of Bulgaria',
-            alpha3: 'BGR',
-          },
-          {
-            id: 8145,
-            name: 'Proxy of Portugal',
-            alpha3: 'PRT',
-          },
-          {
-            id: 20554,
-            name: 'Proxy of Brazil',
-            alpha3: 'BRA',
-          },
-          {
-            id: 20562,
-            name: 'Proxy of India',
-            alpha3: 'IND',
-          },
-        ],
-        period: [
-          {
-            id: '1w',
-            name: '1 week',
-          },
-          {
-            id: '2w',
-            name: '2 weeks',
-          },
-          {
-            id: '1m',
-            name: '1 month',
-          },
-          {
-            id: '2m',
-            name: '2 months',
-          },
-          {
-            id: '3m',
-            name: '3 months',
-          },
-          {
-            id: '6m',
-            name: '6 months',
-          },
-          {
-            id: '9m',
-            name: '9 months',
-          },
-          {
-            id: '12m',
-            name: '12 months',
-          },
-        ],
-        targets: [
-          {
-            sectionId: 32,
-            name: 'For Instagram',
-          },
-          {
-            sectionId: 8,
-            name: 'Other purposes',
-          },
-          {
-            sectionId: 13,
-            name: 'Social media',
-          },
-          {
-            sectionId: 39,
-            name: 'For Web scraping',
-          },
-          {
-            sectionId: 7,
-            name: 'Web Scraping',
-          },
-          {
-            sectionId: 79,
-            name: 'Online Marketplaces',
-          },
-        ],
-      },
-      resident: {
-        tariffs: [
-          {
-            id: 6928,
-            name: '500 Mb',
-            personal: false,
-          },
-          {
-            id: 25208,
-            name: '1 Gb',
-            personal: true,
-          },
-          {
-            id: 9866,
-            name: '1 Gb',
-            personal: false,
-          },
-          {
-            id: 25209,
-            name: '3 Gb',
-            personal: true,
-          },
-          {
-            id: 11403,
-            name: '3 Gb',
-            personal: false,
-          },
-          {
-            id: 25210,
-            name: '10 Gb',
-            personal: true,
-          },
-          {
-            id: 25211,
-            name: '25 Gb',
-            personal: true,
-          },
-          {
-            id: 11404,
-            name: '10 Gb',
-            personal: false,
-          },
-          {
-            id: 9982,
-            name: '25 Gb',
-            personal: false,
-          },
-          {
-            id: 6938,
-            name: '50 Gb',
-            personal: false,
-          },
-          {
-            id: 25212,
-            name: '50 Gb',
-            personal: true,
-          },
-          {
-            id: 6937,
-            name: '100 Gb',
-            personal: false,
-          },
-          {
-            id: 17721,
-            name: '100 Gb',
-            personal: true,
-          },
-          {
-            id: 25213,
-            name: '200 Gb',
-            personal: true,
-          },
-          {
-            id: 11407,
-            name: '200 Gb',
-            personal: false,
-          },
-          {
-            id: 6936,
-            name: '300 Gb',
-            personal: false,
-          },
-          {
-            id: 25214,
-            name: '300 Gb',
-            personal: true,
-          },
-          {
-            id: 25215,
-            name: '500 Gb',
-            personal: true,
-          },
-          {
-            id: 11405,
-            name: '500 Gb',
-            personal: false,
-          },
-          {
-            id: 25216,
-            name: '750 Gb',
-            personal: true,
-          },
-          {
-            id: 11406,
-            name: '750 Gb',
-            personal: false,
-          },
-          {
-            id: 6935,
-            name: '1000 Gb',
-            personal: false,
-          },
-          {
-            id: 25217,
-            name: '1000 Gb',
-            personal: true,
-          },
-          {
-            id: 25218,
-            name: '3000 Gb',
-            personal: true,
-          },
-          {
-            id: 11413,
-            name: '3000 Gb',
-            personal: false,
-          },
-        ],
-        targets: [],
-      },
-      amounts: [
-        {
-          id: '1',
-          text: '1 шт',
-        },
-        {
-          id: '10',
-          text: '10 шт',
-        },
-        {
-          id: '20',
-          text: '20 шт',
-        },
-        {
-          id: '30',
-          text: '30 шт',
-        },
-        {
-          id: '50',
-          text: '50 шт',
-        },
-        {
-          id: '100',
-          text: '100 шт',
-        },
-      ],
-    };
+    return productReferenceFallback;
   }
 
   async getGeoReference() {
@@ -690,14 +317,23 @@ export class ProductService {
 
   async updateRotation(data: UpdateResident) {
     try {
-      await this.proxySeller.post('/residentsubuser/update', {
+      const response = await this.proxySeller.post('/residentsubuser/update', {
         rotation: data.rotation,
         package_key: data.package_key,
       });
+      if (response.data?.status !== 'success') {
+        throw new HttpException('Unable to update resident rotation', 502);
+      }
+
+      this.invalidateProviderReads(
+        '/residentsubuser/packages',
+        '/residentsubuser/lists',
+      );
 
       return { status: 'success' };
     } catch (err) {
-      throw new HttpException('Try later', 403);
+      if (err instanceof HttpException) throw err;
+      throw new HttpException('Unable to update resident rotation', 502);
     }
   }
 
@@ -707,50 +343,54 @@ export class ProductService {
     if (!Object.keys(Proxy).includes(type)) {
       throw new HttpException('Invalid type', 400);
     }
-    const response: AxiosResponse<ReferenceSingleResponse> =
-      await this.proxySeller.get(`/reference/list/${type}`);
-    const reference = response.data;
-
-    if (!reference.data) {
-      return {
-        status: 'error',
-        message: 'Error accessing the service. Repeat the request later!',
-      };
-    }
-    const amounts = [
-      {
-        id: '10',
-        text: '10 шт',
-      },
-      {
-        id: '20',
-        text: '20 шт',
-      },
-      {
-        id: '30',
-        text: '30 шт',
-      },
-      {
-        id: '50',
-        text: '50 шт',
-      },
-      {
-        id: '100',
-        text: '100 шт',
-      },
-    ];
+    const reference = productReferenceFallback[type as Proxy];
 
     return {
       status: 'success',
-      country: reference?.data.items.country,
-      targets: reference?.data.items.target.map(({ sectionId, name }) => ({
-        sectionId,
-        name,
-      })),
-      period: reference?.data.items.period,
-      tariffs: reference?.data.items.tarifs,
-      amounts: type !== 'resident' ? amounts : undefined,
+      country: 'country' in reference ? reference.country : [],
+      targets: reference.targets,
+      period: 'period' in reference ? reference.period : [],
+      tariffs: 'tariffs' in reference ? reference.tariffs : undefined,
+      amounts:
+        type !== 'resident'
+          ? productReferenceFallback.amounts.filter(({ id }) => id !== '1')
+          : undefined,
     };
+  }
+
+  private async getCurrentResidentTariffId(
+    tariffName: string,
+  ): Promise<string | number> {
+    try {
+      const response = await this.proxySeller.get('/reference/list/resident', {
+        timeout: 20000,
+      });
+      const tariffs = response.data?.data?.items?.tarifs;
+      if (response.data?.status !== 'success' || !Array.isArray(tariffs)) {
+        throw new HttpException('Unable to load current resident tariffs', 502);
+      }
+      const normalizedName = tariffName.trim().toLowerCase();
+      const tariff = tariffs.find((item: unknown) => {
+        if (typeof item !== 'object' || item === null) return false;
+        const candidate = item as Record<string, unknown>;
+        return (
+          candidate.personal === true &&
+          typeof candidate.name === 'string' &&
+          candidate.name.trim().toLowerCase() === normalizedName
+        );
+      }) as Record<string, unknown> | undefined;
+      const tariffId = tariff?.id;
+      if (typeof tariffId === 'string') {
+        const normalizedId = tariffId.trim();
+        if (normalizedId) return normalizedId;
+      } else if (Number.isSafeInteger(tariffId) && Number(tariffId) > 0) {
+        return tariffId as number;
+      }
+      throw new HttpException('Resident tariff not found', 400);
+    } catch (error) {
+      if (error instanceof HttpException) throw error;
+      throw new HttpException('Unable to load current resident tariffs', 502);
+    }
   }
 
   async getCalc(
@@ -843,16 +483,61 @@ export class ProductService {
       const proxySellerMap = new Map(
         orders.map((order) => [String(order.proxySellerId), order.id]),
       );
+      const orderNumberMap = new Map(
+        orders
+          .filter((order) => order.orderNumber)
+          .map((order) => [order.orderNumber, order.id]),
+      );
+      const unnumberedOrderIds = new Set(
+        orders
+          .filter((order) => order.orderNumber === null)
+          .map((order) => order.id),
+      );
+      const legacyBaseOrderNumberMap = new Map<string, string>();
+      const ambiguousLegacyBases = new Set<string>();
+      if (type === 'isp') {
+        for (const order of orders) {
+          const match = /^(\d+_\d+)_e_[A-Za-z0-9]+$/.exec(
+            order.orderNumber ?? '',
+          );
+          if (
+            !match ||
+            match[1].split('_')[0] !== String(order.proxySellerId)
+          ) {
+            continue;
+          }
+          const baseOrderNumber = match[1];
+          if (ambiguousLegacyBases.has(baseOrderNumber)) continue;
+          if (legacyBaseOrderNumberMap.has(baseOrderNumber)) {
+            legacyBaseOrderNumberMap.delete(baseOrderNumber);
+            ambiguousLegacyBases.add(baseOrderNumber);
+          } else {
+            legacyBaseOrderNumberMap.set(baseOrderNumber, order.id);
+          }
+        }
+      }
+      const getOwnedOrderId = (item: {
+        order_id: string | number;
+        order_number?: string;
+        base_order_number?: string;
+      }) =>
+        orderNumberMap.get(item.order_number ?? null) ??
+        orderNumberMap.get(item.base_order_number ?? null) ??
+        proxySellerMap.get(String(item.order_id)) ??
+        (item.base_order_number
+          ? legacyBaseOrderNumberMap.get(item.base_order_number)
+          : undefined);
       const orderByProxySellerId = new Map(
         orders.map((order) => [String(order.proxySellerId), order]),
       );
 
       if (type !== 'resident') {
-        const response: AxiosResponse<ActiveProxy> = await this.proxySeller.get(
+        const response = await this.getProviderData<ActiveProxy>(
           `/proxy/list/${type}`,
+          PROVIDER_LIST_CACHE,
         );
 
-        if (response.data.status !== 'success') {
+        if (response.status !== 'success') {
           return {
             status: 'error',
             message: 'Invalid response from proxy provider',
@@ -860,8 +545,8 @@ export class ProductService {
         }
 
         const filteredItems =
-          response.data.data.items
-            ?.filter((item) => proxySellerMap.has(String(item.order_id)))
+          response.data.items
+            ?.filter((item) => Boolean(getOwnedOrderId(item)))
             ?.map(
               ({
                 id,
@@ -874,6 +559,7 @@ export class ProductService {
                 password,
                 order_id,
                 order_number,
+                base_order_number,
                 auth_ip,
                 can_prolong,
                 date_end,
@@ -890,14 +576,23 @@ export class ProductService {
                 order_number,
                 auth_ip,
                 can_prolong,
-                orderId: proxySellerMap.get(String(order_id)),
+                orderId: getOwnedOrderId({
+                  order_id,
+                  order_number,
+                  base_order_number,
+                }),
                 date_end,
               }),
             ) ?? [];
 
         await Promise.all(
           filteredItems
-            .filter((item) => item.order_number && item.orderId)
+            .filter(
+              (item) =>
+                item.order_number &&
+                item.orderId &&
+                unnumberedOrderIds.has(item.orderId),
+            )
             .map((item) =>
               this.prisma.order.updateMany({
                 where: {
@@ -919,41 +614,60 @@ export class ProductService {
         console.log(
           '[getActiveProxyList] Fetching resident packages from ProxySeller',
         );
-        const traffic = await this.proxySeller.get(`/residentsubuser/packages`);
-        const packages = traffic.data.data || [];
+        const traffic = await this.getProviderData<any>(
+          '/residentsubuser/packages',
+          PROVIDER_LIST_CACHE,
+        );
+        if (traffic?.status !== 'success' || !Array.isArray(traffic.data)) {
+          throw new HttpException('Resident packages unavailable', 502);
+        }
+        const packages = traffic.data;
         console.log(
           `[getActiveProxyList] Got ${packages.length} packages from ProxySeller`,
         );
 
-        const proxySellerIds = orders.map((order) =>
-          String(order.proxySellerId),
+        const packageByKey = new Map<string, any>(
+          packages.map((item) => [String(item.package_key), item]),
         );
+        const providerOrders = orders.filter((order) =>
+          packageByKey.has(String(order.proxySellerId)),
+        );
+        const activeOrders = providerOrders.filter(
+          (order) =>
+            packageByKey.get(String(order.proxySellerId)).is_active !== false,
+        );
+        const proxySellerIds = (
+          activeOrders.length ? activeOrders : providerOrders
+        ).map((order) => String(order.proxySellerId));
         console.log(
           `[getActiveProxyList] User orders proxySellerIds:`,
           JSON.stringify(proxySellerIds),
         );
 
         for (const proxySellerId of proxySellerIds) {
+          const foundPackage = packageByKey.get(proxySellerId);
           console.log(
             `[getActiveProxyList] Fetching lists for package_key: ${proxySellerId}`,
           );
-          const response = await this.proxySeller.get(
-            `/residentsubuser/lists?package_key=${proxySellerId}`,
-          );
+          let response: any;
+          try {
+            response = await this.getProviderData<any>(
+              `/residentsubuser/lists?package_key=${proxySellerId}`,
+              PROVIDER_LIST_CACHE,
+            );
+          } catch (error) {
+            if (foundPackage?.is_active === false) continue;
+            throw error;
+          }
           console.log(
-            `[getActiveProxyList] Lists response for ${proxySellerId}: status=${response.data.status}, items=${response.data.data?.length ?? 0}`,
+            `[getActiveProxyList] Lists response for ${proxySellerId}: status=${response.status}, items=${response.data?.length ?? 0}`,
           );
 
-          if (response.data.status !== 'success') {
-            console.warn(
-              `[getActiveProxyList] Skipping ${proxySellerId} - status: ${response.data.status}`,
-            );
-            continue;
+          if (response?.status !== 'success' || !Array.isArray(response.data)) {
+            if (foundPackage?.is_active === false) continue;
+            throw new HttpException('Resident proxy lists unavailable', 502);
           }
 
-          const foundPackage = packages.find(
-            (p) => p.package_key === proxySellerId,
-          );
           const residentOrder = orderByProxySellerId.get(proxySellerId);
           console.log(
             `[getActiveProxyList] Package ${proxySellerId}: found=${!!foundPackage}, is_active=${foundPackage?.is_active}, expired_at=${JSON.stringify(foundPackage?.expired_at)}, traffic_left=${foundPackage?.traffic_left}`,
@@ -961,7 +675,7 @@ export class ProductService {
 
           result.push({
             package_info: foundPackage,
-            package_list: response.data.data ?? null,
+            package_list: response.data ?? null,
             orderId: residentOrder?.id,
             order_number: residentOrder?.orderNumber,
             tariff: residentOrder?.tariff,
@@ -984,7 +698,14 @@ export class ProductService {
         };
       }
     } catch (error) {
-      console.error('Error fetching active proxy list:', error);
+      console.error('Error fetching active proxy list', {
+        type,
+        status: axios.isAxiosError(error) ? error.response?.status : undefined,
+        message:
+          error instanceof HttpException
+            ? error.message
+            : 'Provider read failed',
+      });
       return {
         status: 'error',
         message: 'Error fetching active proxy list',
@@ -1008,8 +729,9 @@ export class ProductService {
         const requestPayload: any = {
           countryId: orderInfo.countryId,
           periodId: orderInfo.periodId,
-          paymentId: 1,
+          paymentId: 'balance',
           quantity: orderInfo.quantity,
+          sectionCode: orderInfo.type,
         };
 
         // Add optional fields only if provided
@@ -1041,13 +763,18 @@ export class ProductService {
           '[PRODUCT.SERVICE] Non-resident response:',
           JSON.stringify(response.data, null, 2),
         );
+        if (response.data?.status === 'error') {
+          throw new ProviderOrderRejectedException(
+            response.data?.errors?.[0]?.message || 'Failed to place an order',
+          );
+        }
         if (
           response.data?.status !== 'success' ||
           !response.data?.data?.orderId
         ) {
           throw new HttpException(
-            response.data?.errors?.[0]?.message || 'Failed to place an order',
-            400,
+            'Provider purchase requires reconciliation',
+            502,
           );
         }
 
@@ -1056,182 +783,39 @@ export class ProductService {
           orderNumber: response.data.data.listBaseOrderNumbers?.[0],
           package_key: undefined,
         };
+        this.invalidateProviderReads(`/proxy/list/${orderInfo.type}`);
         console.log('[PRODUCT.SERVICE] Returning non-resident result:', result);
         return result;
       } else {
-        console.log('[PRODUCT.SERVICE] Processing resident order');
-        console.log('[PRODUCT.SERVICE] Tariff ID:', orderInfo.tariffId);
-        console.log('[PRODUCT.SERVICE] User ID:', orderInfo.userId);
-        console.log('[PRODUCT.SERVICE] Tariff string:', orderInfo.tariff);
-
-        const tariffResponse = await this.proxySeller.post('/order/make', {
-          tarifId: orderInfo.tariffId,
-          paymentId: 1,
-        });
-        console.log(
-          '[PRODUCT.SERVICE] Tariff response:',
-          JSON.stringify(tariffResponse.data, null, 2),
+        const result = await new ResidentProvisioner(
+          this.prisma,
+          this.proxySeller,
+        ).provision(orderInfo);
+        this.invalidateProviderReads(
+          '/residentsubuser/packages',
+          '/residentsubuser/lists',
         );
-
-        if (
-          tariffResponse.data?.status !== 'success' ||
-          !tariffResponse.data?.data?.orderId
-        ) {
-          throw new HttpException(
-            tariffResponse.data?.errors?.[0]?.message ||
-              'Failed to place a resident order',
-            400,
-          );
-        }
-
-        const orderNumber = tariffResponse.data.data.listBaseOrderNumbers?.[0];
-
-        const tariff = await this.convertToBytes(orderInfo.tariff as string);
-        console.log('[PRODUCT.SERVICE] Converted tariff to bytes:', tariff);
-
-        const proxies = await this.getActiveProxyList(
-          orderInfo.userId,
-          'resident',
-        );
-        console.log(
-          '[PRODUCT.SERVICE] getActiveProxyList returned status:',
-          proxies.status,
-        );
-        console.log('[PRODUCT.SERVICE] Proxies data exists:', !!proxies.data);
-        console.log(
-          '[PRODUCT.SERVICE] Proxies items exists:',
-          !!proxies.data?.items,
-        );
-        console.log(
-          '[PRODUCT.SERVICE] Proxies items length:',
-          proxies.data?.items?.length,
-        );
-        console.log(
-          '[PRODUCT.SERVICE] Full proxies response:',
-          JSON.stringify(proxies, null, 2),
-        );
-
-        const resident = proxies.data?.items[0];
-        console.log(
-          '[PRODUCT.SERVICE] Resident (first item):',
-          resident ? 'EXISTS' : 'NULL/UNDEFINED',
-        );
-        console.log(
-          '[PRODUCT.SERVICE] Resident value:',
-          JSON.stringify(resident, null, 2),
-        );
-        console.log(
-          '[PRODUCT.SERVICE] Resident (first item):',
-          resident ? 'EXISTS' : 'NULL/UNDEFINED',
-        );
-        console.log(
-          '[PRODUCT.SERVICE] Resident value:',
-          JSON.stringify(resident, null, 2),
-        );
-        if (resident) {
-          console.log(
-            '[PRODUCT.SERVICE] Resident found, accessing package_info',
-          );
-          console.log(
-            '[PRODUCT.SERVICE] package_info exists:',
-            !!resident.package_info,
-          );
-          console.log(
-            '[PRODUCT.SERVICE] package_info value:',
-            JSON.stringify(resident.package_info, null, 2),
-          );
-
-          if (!resident.package_info) {
-            console.error(
-              '[PRODUCT.SERVICE] ERROR: package_info is null/undefined!',
-            );
-            throw new HttpException(
-              'Package info is missing for resident proxy',
-              500,
-            );
-          }
-
-          console.log(
-            '[PRODUCT.SERVICE] package_key:',
-            resident.package_info.package_key,
-          );
-          console.log(
-            '[PRODUCT.SERVICE] traffic_limit:',
-            resident.package_info.traffic_limit,
-          );
-
-          const response = await this.proxySeller.post(
-            '/residentsubuser/update',
-            {
-              is_link_date: false,
-              traffic_limit: String(
-                Number(resident.package_info.traffic_limit) + Number(tariff),
-              ),
-              is_active: true,
-              expired_at: await this.getOneMonthLaterFormatted(),
-              package_key: resident.package_info.package_key,
-            },
-          );
-          console.log(
-            '[PRODUCT.SERVICE] Update response:',
-            JSON.stringify(response.data, null, 2),
-          );
-
-          // Check if update was successful
-          if (response.data.status !== 'success' || !response.data.data) {
-            console.error(
-              '[PRODUCT.SERVICE] ERROR: Update resident package failed:',
-              JSON.stringify(response.data.errors, null, 2),
-            );
-            throw new HttpException(
-              response.data.errors?.[0]?.message ||
-                'Failed to update resident package',
-              500,
-            );
-          }
-
-          console.log('[PRODUCT.SERVICE] Returning update result');
-          return {
-            package_key: response.data.data.package_key,
-            orderId: tariffResponse.data.data.orderId.toString(),
-            orderNumber,
-          };
-        } else {
-          console.log(
-            '[PRODUCT.SERVICE] No existing resident found, creating new one',
-          );
-          const response = await this.proxySeller.post(
-            '/residentsubuser/create',
-            {
-              is_link_date: false,
-              rotation: 1,
-              is_active: true,
-              traffic_limit: tariff.toString(),
-            },
-          );
-          console.log(
-            '[PRODUCT.SERVICE] Create response:',
-            JSON.stringify(response.data, null, 2),
-          );
-          console.log('[PRODUCT.SERVICE] Returning create result');
-          return {
-            package_key: response.data.data.package_key,
-            orderId: tariffResponse.data.data.orderId.toString(),
-            orderNumber,
-          };
-        }
+        return result;
       }
     } catch (error) {
-      console.error('[PRODUCT.SERVICE] ERROR in placeOrder:');
-      console.error('[PRODUCT.SERVICE] Error message:', error.message);
-      console.error('[PRODUCT.SERVICE] Error stack:', error.stack);
-      console.error('[PRODUCT.SERVICE] Full error:', error);
-      console.error(
-        '[PRODUCT.SERVICE] OrderInfo that caused error:',
-        JSON.stringify(orderInfo, null, 2),
-      );
+      // Axios errors include the API key in config.baseURL; log only safe fields.
+      console.error('[PRODUCT.SERVICE] Order failed', {
+        orderId: orderInfo.orderId,
+        type: orderInfo.type,
+        message:
+          error instanceof HttpException
+            ? error.message
+            : 'Provider transport or persistence failure',
+        status: error.response?.status,
+      });
       if (error instanceof HttpException) {
         throw error;
+      }
+      if (axios.isAxiosError(error) && error.response?.status === 403) {
+        throw new ProviderOrderRejectedException(
+          'Provider rejected the order',
+          502,
+        );
       }
       throw new HttpException('Failed to place an order', 500);
     }
@@ -1244,6 +828,78 @@ export class ProductService {
       console.log('wow did not find order', data.orderId);
       throw new HttpException('Order not found', 404);
     }
+    if (
+      !data.user?.id ||
+      data.user.id !== order.userId ||
+      order.type !== data.type
+    ) {
+      throw new HttpException('Proxy order does not belong to user', 403);
+    }
+    if (data.type !== 'isp' && data.type !== 'ipv6') {
+      throw new HttpException('Use resident renewal endpoint', 400);
+    }
+    const idsArray = (
+      Array.isArray(data.id)
+        ? data.id
+        : typeof data.id === 'string'
+          ? data.id.split(',')
+          : []
+    )
+      .map((id) => (typeof id === 'string' ? id.trim() : ''))
+      .filter(Boolean);
+    if (!idsArray.length || new Set(idsArray).size !== idsArray.length) {
+      throw new HttpException('Invalid proxy IDs', 400);
+    }
+    const months = Number(data.periodId.slice(0, -1));
+    if (![1, 3, 6].includes(months) || data.periodId !== `${months}m`) {
+      throw new HttpException('Invalid renewal period', 400);
+    }
+    const requestKey = createHash('sha256')
+      .update(JSON.stringify([order.id, [...idsArray].sort(), data.periodId]))
+      .digest('hex');
+    const previous = await this.prisma.proxyRenewalAttempt.findFirst({
+      where: {
+        sourceOrderId: order.id,
+        requestKey,
+        status: 'PAID',
+        createdAt: { gte: new Date(Date.now() - 15 * 60 * 1000) },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+    if (previous) {
+      throw new HttpException(
+        'This renewal was recently completed; verify expiry before retrying',
+        409,
+      );
+    }
+    const owned = await this.getActiveProxyList(order.userId, data.type);
+    if (owned.status !== 'success' || !owned.data?.items) {
+      throw new HttpException('Unable to verify proxy ownership', 503);
+    }
+    const orderItems = owned.data.items.filter(
+      (item) => item.orderId === order.id,
+    );
+    const ownedIds = new Set(orderItems.map((item) => String(item.id)));
+    if (idsArray.some((id) => !ownedIds.has(id))) {
+      throw new HttpException('Proxy does not belong to order', 403);
+    }
+    let providerOrderIds: string[] = [];
+    if (data.type === 'ipv6') {
+      if (idsArray.length !== orderItems.length) {
+        throw new HttpException(
+          'IPv6 renewal requires all proxies in the order',
+          400,
+        );
+      }
+      providerOrderIds = [
+        ...new Set(
+          orderItems.map((item) => String(item.order_id ?? '').trim()),
+        ),
+      ];
+      if (providerOrderIds.some((id) => !id)) {
+        throw new HttpException('Unable to verify provider order IDs', 503);
+      }
+    }
     const user = await this.prisma.user.findUnique({
       where: { id: order.userId },
     });
@@ -1251,226 +907,645 @@ export class ProductService {
       console.log('wow did not work because of user');
       throw new HttpException('User not found', 404);
     }
-    const idsArray = data.id
-      .split(',')
-      .map((s) => s.trim())
-      .filter((s) => s.length > 0);
     const count = idsArray.length;
-
-    const currentPrice = count * (data.type === 'isp' ? 2.4 : 0.08);
+    const currentPrice = count * months * (data.type === 'isp' ? 2.4 : 0.08);
     if (new Decimal(user.balance).lt(currentPrice)) {
-      console.log(
-        'wow did not work because of user insufficient balance',
-        user,
-      );
       throw new HttpException('Insufficient balance', 400);
     }
-    const response = await this.proxySeller.post(`/prolong/make/${data.type}`, {
-      ids: data.id,
-      periodId: data.periodId,
-      paymentId: '1',
+    const requestedIds = new Set(idsArray);
+    const originalExpiry = parseProxyExpiry(order.end_date);
+    const expiresBefore: Record<string, string> = {};
+    const expiresAfter: Record<string, string> = {};
+    const expiryDates = orderItems.map((item) => {
+      const currentExpiry = parseProxyExpiry(item.date_end) ?? originalExpiry;
+      if (!currentExpiry) {
+        throw new HttpException('Unable to determine proxy expiry', 503);
+      }
+      if (requestedIds.has(String(item.id))) {
+        expiresBefore[String(item.id)] = formatProxyExpiry(currentExpiry);
+        expiresAfter[String(item.id)] = formatProxyExpiry(
+          addProxyMonths(currentExpiry, months),
+        );
+      }
+      return {
+        id: String(item.id),
+        date: requestedIds.has(String(item.id))
+          ? addProxyMonths(currentExpiry, months)
+          : currentExpiry,
+      };
     });
-    console.log('response', response.data);
-    if (response.data.status !== 'success') {
-      throw new HttpException('Invalid data', 400);
+    const sourceEndDate = formatProxyExpiry(
+      new Date(
+        Math.max(
+          originalExpiry?.getTime() ?? 0,
+          ...expiryDates.map((item) => item.date.getTime()),
+        ),
+      ),
+    );
+    const renewalEndDate = formatProxyExpiry(
+      new Date(
+        Math.max(
+          ...expiryDates
+            .filter((item) => requestedIds.has(item.id))
+            .map((item) => item.date.getTime()),
+        ),
+      ),
+    );
+    let attempt;
+    try {
+      attempt = await this.prisma.$transaction(async (tx) => {
+        const created = await tx.proxyRenewalAttempt.create({
+          data: {
+            sourceOrderId: order.id,
+            activeSourceOrderId: order.id,
+            userId: order.userId,
+            type: data.type,
+            ids: idsArray,
+            periodId: data.periodId,
+            requestKey,
+            amount: currentPrice,
+            expiresBefore,
+            expiresAfter,
+            sourceEndDate,
+            renewalEndDate,
+            status: 'PROCESSING',
+          },
+        });
+        const reserved = await tx.user.updateMany({
+          where: { id: order.userId, balance: { gte: currentPrice } },
+          data: { balance: { decrement: currentPrice } },
+        });
+        if (reserved.count !== 1) {
+          throw new HttpException('Insufficient balance', 400);
+        }
+        return created;
+      });
+    } catch (error) {
+      if (error.code === 'P2002') {
+        throw new HttpException('Renewal is pending confirmation', 409);
+      }
+      throw error;
     }
-    await this.prisma.user.update({
-      where: { id: order.userId },
-      data: {
-        balance: { decrement: currentPrice },
-      },
+    let response;
+    try {
+      response = await this.proxySeller.post(`/prolong/make/${data.type}`, {
+        ...(data.type === 'ipv6'
+          ? { orderIds: providerOrderIds }
+          : { ids: idsArray }),
+        periodId: data.periodId,
+        paymentId: 'balance',
+      });
+    } catch (error) {
+      console.warn('[PRODUCT.SERVICE] Proxy renewal request failed', {
+        orderId: order.id,
+        type: data.type,
+        status: error.response?.status,
+      });
+      throw new HttpException('Provider renewal request failed', 502);
+    }
+    if (!response.data?.status) {
+      throw new HttpException('Provider renewal requires reconciliation', 503);
+    }
+    if (response.data.status === 'error') {
+      const providerMessage = response.data.errors?.[0]?.message;
+      console.warn('[PRODUCT.SERVICE] Proxy renewal rejected', {
+        orderId: order.id,
+        type: data.type,
+        providerMessage:
+          typeof providerMessage === 'string'
+            ? providerMessage
+            : 'Unknown provider error',
+      });
+      await this.prisma.$transaction(async (tx) => {
+        const canceled = await tx.proxyRenewalAttempt.updateMany({
+          where: { id: attempt.id, status: 'PROCESSING' },
+          data: { status: 'CANCELED', activeSourceOrderId: null },
+        });
+        if (canceled.count === 1) {
+          await tx.user.update({
+            where: { id: order.userId },
+            data: { balance: { increment: currentPrice } },
+          });
+        }
+      });
+      throw new HttpException('Provider rejected renewal', 502);
+    }
+    if (response.data.status !== 'success') {
+      throw new HttpException('Provider renewal requires reconciliation', 503);
+    }
+    const providerOrderId = response.data.data?.orderId;
+    if (!providerOrderId) {
+      throw new HttpException('Provider renewal requires reconciliation', 503);
+    }
+    await this.prisma.proxyRenewalAttempt.update({
+      where: { id: attempt.id },
+      data: { providerOrderId: String(providerOrderId) },
     });
-    await this.prisma.order.update({
-      where: { id: data.orderId },
-      data: {
-        end_date: await this.getNextMonthDate(order.end_date),
-      },
-    });
-    await this.prisma.order.create({
-      data: {
-        type: order.type,
-        userId: order.userId,
-        country: order.country,
-        quantity: order.quantity,
-        periodDays: order.periodDays,
-        proxyType: order.proxyType,
-        status: 'PAID',
-        goal: order.goal,
-        tariff: order.tariff,
-        totalPrice: currentPrice,
-        orderId: `${response.data.data.orderId}`,
-        proxySellerId: `${response.data.data.orderId}`,
-        end_date: new Date(
-          Date.now() + 30 * 24 * 60 * 60 * 1000,
-        ).toLocaleDateString('ru-RU'),
-      },
-    });
+    let confirmedItems: Array<{
+      id: string;
+      orderId: string;
+      date_end: string;
+    }> | null = null;
+    for (let read = 0; read < 3; read++) {
+      this.invalidateProviderReads(`/proxy/list/${data.type}`);
+      try {
+        const current = await this.getActiveProxyList(order.userId, data.type);
+        if (current.status === 'success' && current.data?.items) {
+          const candidates = current.data.items.filter(
+            (item) => item.orderId === order.id,
+          );
+          const byId = new Map(
+            candidates.map((item) => [String(item.id), item]),
+          );
+          const allAdvanced = idsArray.every((id) => {
+            const actual = parseProxyExpiry(byId.get(id)?.date_end);
+            const before = parseProxyExpiry(expiresBefore[id]);
+            return (
+              actual &&
+              before &&
+              actual.getTime() - before.getTime() >=
+                months * 30 * 24 * 60 * 60 * 1000
+            );
+          });
+          if (allAdvanced) {
+            confirmedItems = candidates;
+            break;
+          }
+        }
+      } catch (error) {
+        // A paid provider response remains reserved for reconciliation.
+      }
+      if (read < 2) {
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+      }
+    }
+    if (!confirmedItems) {
+      throw new HttpException('Provider renewal requires reconciliation', 503);
+    }
+    const confirmedExpiries: Record<string, string> = {};
+    for (const id of idsArray) {
+      const item = confirmedItems.find(
+        (candidate) => String(candidate.id) === id,
+      );
+      const actual = parseProxyExpiry(item?.date_end);
+      if (!actual) {
+        throw new HttpException(
+          'Provider renewal requires reconciliation',
+          503,
+        );
+      }
+      confirmedExpiries[id] = formatProxyExpiry(actual);
+    }
+    const confirmedSourceEndDate = formatProxyExpiry(
+      new Date(
+        Math.max(
+          ...confirmedItems.map(
+            (item) => parseProxyExpiry(item.date_end)?.getTime() ?? 0,
+          ),
+        ),
+      ),
+    );
+    const confirmedRenewalEndDate = formatProxyExpiry(
+      new Date(
+        Math.max(
+          ...idsArray.map(
+            (id) => parseProxyExpiry(confirmedExpiries[id])?.getTime() ?? 0,
+          ),
+        ),
+      ),
+    );
+    try {
+      await this.prisma.$transaction(async (tx) => {
+        await tx.order.update({
+          where: { id: data.orderId },
+          data: { end_date: confirmedSourceEndDate },
+        });
+        const localOrder = await tx.order.create({
+          data: {
+            type: order.type,
+            userId: order.userId,
+            country: order.country,
+            quantity: count,
+            periodDays: order.periodDays,
+            proxyType: order.proxyType,
+            status: 'PAID',
+            goal: order.goal,
+            tariff: order.tariff,
+            totalPrice: currentPrice,
+            orderId: String(providerOrderId),
+            proxySellerId: null,
+            end_date: confirmedRenewalEndDate,
+          },
+        });
+        await tx.proxyRenewalAttempt.update({
+          where: { id: attempt.id },
+          data: {
+            status: 'PAID',
+            activeSourceOrderId: null,
+            localOrderId: localOrder.id,
+            expiresAfter: confirmedExpiries,
+            sourceEndDate: confirmedSourceEndDate,
+            renewalEndDate: confirmedRenewalEndDate,
+          },
+        });
+      });
+    } catch (error) {
+      console.error('[PRODUCT.SERVICE] Provider renewal needs reconciliation', {
+        orderId: order.id,
+        type: data.type,
+        providerOrderId: String(providerOrderId),
+      });
+      if (error instanceof HttpException) throw error;
+      throw new HttpException('Provider renewal requires reconciliation', 503);
+    }
+    this.invalidateProviderReads(`/proxy/list/${data.type}`);
     return { status: 'success' };
   }
 
-  async prolongResident(data: ProlongResidentDto) {
-    const order = await this.prisma.order.findFirst({
+  async withResidentLock<T>(
+    userId: string,
+    action: () => Promise<T>,
+  ): Promise<T> {
+    const { Client } = require('pg');
+    const client = new Client({
+      connectionString: this.configService.get<string>('DATABASE_URL'),
+      connectionTimeoutMillis: 10000,
+    });
+    // A session lock is released by PostgreSQL even if the process restarts.
+    let disconnected = false;
+    client.on('error', () => {
+      disconnected = true;
+    });
+    try {
+      await client.connect();
+      const result = await client.query(
+        'SELECT pg_try_advisory_lock(hashtextextended($1, 0)) AS locked',
+        [`resident:${userId}`],
+      );
+      if (!result.rows[0]?.locked)
+        throw new HttpException(
+          'Resident order is already being processed',
+          409,
+        );
+      const value = await action();
+      if (disconnected)
+        throw new HttpException(
+          'Resident operation requires confirmation; retry the same order',
+          503,
+        );
+      return value;
+    } finally {
+      await client.end().catch(() => {});
+    }
+  }
+
+  async getPendingResidentOrder(userId: string, tariff?: string) {
+    const pending = await this.prisma.order.findFirst({
       where: {
-        id: data.orderId,
-        userId: data.user.id,
-        type: Proxy.resident,
-        status: 'PAID',
-        proxySellerId: data.packageKey,
+        userId,
+        type: 'resident',
+        status: { in: ['PENDING', 'PROCESSING'] },
+        OR: [
+          { residentFulfillment: { not: Prisma.DbNull } },
+          { status: 'PROCESSING' },
+          { orderId: { not: null } },
+        ],
       },
+      orderBy: { createdAt: 'asc' },
     });
+    if (pending && tariff && pending.tariff !== tariff) {
+      throw new HttpException(
+        `Complete resident order ${pending.id} before buying another tariff`,
+        409,
+      );
+    }
+    return pending;
+  }
 
-    if (!order) {
+  async finishResidentOrder(
+    orderId: string,
+    userId: string,
+    promocode?: string,
+  ) {
+    return this.withResidentLock(userId, () =>
+      this.finishResidentOrderLocked(orderId, userId, promocode),
+    );
+  }
+
+  private async finishResidentOrderLocked(
+    orderId: string,
+    userId: string,
+    promocode?: string,
+    sourceOrderId?: string,
+  ) {
+    const order = await this.prisma.order.findUnique({
+      where: { id: orderId },
+    });
+    if (!order || order.userId !== userId || order.type !== 'resident')
       throw new HttpException('Resident order not found', 404);
+    if (order.status === 'PAID') return this.residentCheckoutResult(order);
+    if (order.status === 'CANCELED')
+      throw new HttpException('Order canceled', 409);
+    const pending = await this.getPendingResidentOrder(userId, order.tariff!);
+    if (pending && pending.id !== order.id)
+      return this.finishResidentOrderLocked(pending.id, userId);
+    const checkpoint =
+      order.residentFulfillment as unknown as ResidentCheckpoint | null;
+    if (!checkpoint && order.createdAt) {
+      const newer = await this.prisma.order.findFirst({
+        where: {
+          userId,
+          type: 'resident',
+          status: 'PAID',
+          id: { not: order.id },
+          updatedAt: { gt: order.createdAt },
+        },
+      });
+      if (newer)
+        throw new HttpException(
+          'Resident package has changed since checkout; refresh before buying again',
+          409,
+        );
     }
-
-    const user = await this.prisma.user.findUnique({
-      where: { id: data.user.id },
-    });
-    if (!user) {
-      throw new HttpException('User not found', 404);
+    if (order.status === 'PROCESSING' && !checkpoint) {
+      throw new HttpException(
+        'Previous resident purchase requires reconciliation; no new purchase made',
+        409,
+      );
     }
-
-    const tariffName = data.tariff ?? order.tariff;
-    if (!tariffName) {
-      throw new HttpException('Invalid resident tariff', 400);
+    let price = new Decimal(checkpoint?.charge ?? order.totalPrice);
+    const discountCode = checkpoint ? checkpoint.discountCode : promocode;
+    if (!checkpoint && discountCode) {
+      const coupon = await this.prisma.coupon.findUnique({
+        where: { code: discountCode },
+      });
+      if (!coupon || coupon.limit <= 0)
+        throw new HttpException('Invalid promocode', 400);
+      price = price.mul(Decimal.sub(100, coupon.discount)).div(100);
     }
-
-    const tariffGb = Number.parseInt(tariffName, 10);
-    if (!Number.isFinite(tariffGb)) {
-      throw new HttpException('Invalid resident tariff', 400);
-    }
-
-    const currentPrice = await this.getCalcForOrder(Proxy.resident, tariffGb);
-    if (new Decimal(user.balance).lt(currentPrice)) {
+    const user = await this.prisma.user.findUnique({ where: { id: userId } });
+    if (
+      !user ||
+      !price.isFinite() ||
+      price.lt(0) ||
+      (!checkpoint?.fundsReserved && new Decimal(user.balance).lt(price))
+    )
       throw new HttpException('Insufficient balance', 400);
-    }
+    const tariffId = checkpoint
+      ? undefined
+      : await this.getCurrentResidentTariffId(order.tariff!);
 
-    const reference = await this.getProductReferenceByType(Proxy.resident);
-    if (reference.status !== 'success') {
-      throw new HttpException(reference.message, 400);
-    }
-
-    const tariff = reference.tariffs?.find(
-      (item) =>
-        item.name.toLowerCase() === tariffName.toLowerCase() && item.personal,
-    );
-    if (!tariff) {
-      throw new HttpException('Resident tariff not found', 400);
-    }
-
-    const packagesResponse = await this.proxySeller.get(
-      '/residentsubuser/packages',
-    );
-    const residentPackage = packagesResponse.data.data?.find(
-      (item) => item.package_key === data.packageKey,
-    );
-    if (!residentPackage) {
-      throw new HttpException('Resident package not found', 404);
-    }
-
-    const tariffOrderResponse = await this.proxySeller.post('/order/make', {
-      tarifId: tariff.id,
-      paymentId: 1,
+    const started = await this.prisma.order.updateMany({
+      where: { id: order.id, status: { in: ['PENDING', 'PROCESSING'] } },
+      data: { status: 'PROCESSING' },
     });
-    if (
-      tariffOrderResponse.data.status !== 'success' ||
-      !tariffOrderResponse.data.data?.orderId
-    ) {
-      throw new HttpException(
-        tariffOrderResponse.data.errors?.[0]?.message ||
-          'Failed to renew resident tariff',
-        400,
-      );
-    }
-    const renewalOrderNumber =
-      tariffOrderResponse.data.data.listBaseOrderNumbers?.[0];
-
-    const addedTraffic = await this.convertToBytes(tariffName);
-    const currentTrafficLimit = Number(residentPackage.traffic_limit);
-    if (!Number.isFinite(currentTrafficLimit)) {
-      throw new HttpException('Invalid resident traffic limit', 400);
-    }
-
-    const newEndDate = await this.getOneMonthLaterFormatted();
-    const packageResponse = await this.proxySeller.post(
-      '/residentsubuser/update',
-      {
-        is_link_date: false,
-        rotation: residentPackage.rotation ?? 1,
-        traffic_limit: String(currentTrafficLimit + addedTraffic),
-        is_active: true,
-        expired_at: newEndDate,
-        package_key: data.packageKey,
-      },
-    );
-    if (
-      packageResponse.data.status !== 'success' ||
-      !packageResponse.data.data
-    ) {
-      throw new HttpException(
-        packageResponse.data.errors?.[0]?.message ||
-          'Failed to update resident package',
-        400,
-      );
-    }
-
-    const updatedUser = await this.prisma.$transaction(async (prisma) => {
-      const balance = await prisma.user.update({
-        where: { id: user.id },
-        data: {
-          balance: { decrement: currentPrice },
-        },
-      });
-
-      await prisma.order.update({
+    if (started.count !== 1) {
+      const current = await this.prisma.order.findUnique({
         where: { id: order.id },
-        data: {
-          end_date: newEndDate,
-          tariff: tariffName,
-          totalPrice: currentPrice,
-          ...(renewalOrderNumber && { orderNumber: renewalOrderNumber }),
+      });
+      if (current?.status === 'PAID')
+        return this.residentCheckoutResult(current);
+      throw new HttpException('Resident order state changed', 409);
+    }
+    try {
+      const allocation = await this.placeOrder({
+        type: 'resident',
+        orderId: order.id,
+        userId,
+        tariff: order.tariff!,
+        tariffId,
+        paymentId: 1,
+        charge: price.toString(),
+        discountCode,
+        sourceOrderId,
+      });
+      if (!allocation.package_key || !('end_date' in allocation)) {
+        throw new HttpException(
+          'Incomplete resident allocation; reconciliation required',
+          502,
+        );
+      }
+      const completed = await this.prisma.$transaction(
+        async (tx) => {
+          await tx.$queryRaw`SELECT id FROM "User" WHERE id = ${userId} FOR UPDATE`;
+          const current = await tx.order.findUnique({
+            where: { id: order.id },
+          });
+          if (current?.status === 'PAID') return current;
+          if (!current || current.status !== 'PROCESSING')
+            throw new HttpException('Resident order state changed', 409);
+          const fulfillment =
+            current.residentFulfillment as unknown as ResidentCheckpoint;
+          if (!fulfillment?.fundsReserved || !fulfillment.charge)
+            throw new HttpException(
+              'Resident funds reservation missing; reconciliation required',
+              409,
+            );
+          const settledPrice = new Decimal(fulfillment.charge);
+          await tx.order.updateMany({
+            where: {
+              userId,
+              type: 'resident',
+              proxySellerId: allocation.package_key,
+              id: { not: order.id },
+            },
+            data: { proxySellerId: null },
+          });
+          const customer = await tx.user.findUnique({
+            where: { id: userId },
+            include: { referredBy: true },
+          });
+          const partnerId = customer?.referredBy?.partnerId ?? null;
+          const partnerCommission = partnerId
+            ? settledPrice.mul(0.15)
+            : new Decimal(0);
+          const updated = await tx.order.update({
+            where: { id: order.id },
+            data: {
+              status: 'PAID',
+              totalPrice: settledPrice,
+              promocode: fulfillment.discountCode ?? null,
+              partnerId,
+              partnerCommission,
+              partnerCommissionRecordedAt: new Date(),
+              residentFulfillment: {
+                ...fulfillment,
+                fundsReserved: false,
+                fundsCaptured: true,
+              },
+              proxySellerId: allocation.package_key,
+              orderId: allocation.orderId,
+              orderNumber: allocation.orderNumber,
+              end_date: allocation.end_date,
+            },
+          });
+          if (fulfillment.discountCode && !fulfillment.couponReserved) {
+            throw new HttpException(
+              'Resident coupon reservation missing; reconciliation required',
+              409,
+            );
+          }
+          if (partnerId)
+            await tx.partnerTransaction.create({
+              data: {
+                partnerId,
+                amount: partnerCommission,
+              },
+            });
+          return updated;
+        },
+        { isolationLevel: 'Serializable', timeout: 20000 },
+      );
+      return this.residentCheckoutResult(completed);
+    } catch (error) {
+      const latest = await this.prisma.order.findUnique({
+        where: { id: order.id },
+      });
+      if (latest && !latest.residentFulfillment && !latest.orderId) {
+        await this.prisma.order.updateMany({
+          where: {
+            id: order.id,
+            status: 'PROCESSING',
+            orderId: null,
+            residentFulfillment: { equals: Prisma.DbNull },
+          },
+          data: { status: 'PENDING' },
+        });
+      }
+      throw error;
+    }
+  }
+
+  private async residentCheckoutResult(order: {
+    id: string;
+    userId: string;
+    totalPrice: unknown;
+    end_date: string;
+    tariff: string | null;
+  }) {
+    const user = await this.prisma.user.findUnique({
+      where: { id: order.userId },
+      select: { balance: true },
+    });
+    return {
+      message: 'Successfully finished order',
+      status: 'success',
+      type: 'resident',
+      orderId: order.id,
+      price: Number(order.totalPrice),
+      balance: Number(user?.balance),
+      date_end: order.end_date,
+      tariff: order.tariff,
+    };
+  }
+
+  async prolongResident(data: ProlongResidentDto) {
+    return this.withResidentLock(data.user.id, async () => {
+      const order = await this.prisma.order.findFirst({
+        where: {
+          id: data.orderId,
+          userId: data.user.id,
+          type: 'resident',
+          status: 'PAID',
         },
       });
-
-      await prisma.order.create({
+      if (!order) throw new HttpException('Resident order not found', 404);
+      const tariff = data.tariff ?? order.tariff;
+      if (!tariff) throw new HttpException('Invalid resident tariff', 400);
+      const completed = await this.prisma.order.findFirst({
+        where: {
+          userId: data.user.id,
+          type: 'resident',
+          status: 'PAID',
+          residentFulfillment: { path: ['sourceOrderId'], equals: order.id },
+        },
+        orderBy: { createdAt: 'desc' },
+      });
+      if (completed) {
+        if (completed.tariff !== tariff)
+          throw new HttpException(
+            'This renewal already completed with a different tariff; refresh before buying again',
+            409,
+          );
+        return this.residentCheckoutResult(completed);
+      }
+      if (order.proxySellerId !== data.packageKey) {
+        throw new HttpException('Resident package ownership changed', 409);
+      }
+      const pending = await this.getPendingResidentOrder(data.user.id, tariff);
+      if (pending) {
+        const supersededLegacyOrder =
+          pending.status === 'PROCESSING' &&
+          !pending.orderId &&
+          !pending.residentFulfillment &&
+          pending.createdAt < order.updatedAt;
+        if (!supersededLegacyOrder) {
+          return this.finishResidentOrderLocked(pending.id, data.user.id);
+        }
+        const canceled = await this.prisma.order.updateMany({
+          where: {
+            id: pending.id,
+            status: 'PROCESSING',
+            orderId: null,
+            residentFulfillment: { equals: Prisma.DbNull },
+          },
+          data: { status: 'CANCELED' },
+        });
+        if (canceled.count !== 1) {
+          throw new HttpException('Resident order state changed', 409);
+        }
+      }
+      const reference = await this.getProductReferenceByType('resident');
+      if (
+        reference.status !== 'success' ||
+        !reference.tariffs?.some(
+          (t) => t.personal && t.name.toLowerCase() === tariff.toLowerCase(),
+        )
+      ) {
+        throw new HttpException('Resident tariff not found', 400);
+      }
+      const price = await this.getCalcForOrder(
+        Proxy.resident,
+        Number.parseInt(tariff, 10),
+      );
+      const user = await this.prisma.user.findUnique({
+        where: { id: data.user.id },
+      });
+      if (!user || new Decimal(user.balance).lt(price))
+        throw new HttpException('Insufficient balance', 400);
+      const renewal = await this.prisma.order.create({
         data: {
-          type: order.type,
-          userId: order.userId,
+          userId: data.user.id,
+          type: 'resident',
+          status: 'PENDING',
           country: order.country,
           quantity: order.quantity,
           periodDays: '1m',
           proxyType: order.proxyType,
-          status: 'PAID',
           goal: order.goal,
-          tariff: tariffName,
-          totalPrice: currentPrice,
-          orderId: String(tariffOrderResponse.data.data.orderId),
-          orderNumber: renewalOrderNumber,
-          end_date: newEndDate,
+          tariff,
+          totalPrice: price,
+          end_date: order.end_date,
         },
       });
-
-      return balance;
+      return this.finishResidentOrderLocked(
+        renewal.id,
+        data.user.id,
+        undefined,
+        order.id,
+      );
     });
-
-    return {
-      status: 'success',
-      price: currentPrice,
-      balance: Number(updatedUser.balance),
-      date_end: newEndDate,
-      tariff: tariffName,
-    };
   }
-
   async modifyProxyResident(data: ModifyProxyResidentDto) {
     console.log('[modifyProxyResident] Called with:', JSON.stringify(data));
 
     // Check package status before attempting to create
     try {
-      const packagesResp = await this.proxySeller.get(
+      const packagesResp = await this.getProviderData<any>(
         '/residentsubuser/packages',
+        PROVIDER_LIST_CACHE,
       );
-      const packages = packagesResp.data.data || [];
+      const packages = packagesResp.data || [];
       const pkg = packages.find((p: any) => p.package_key === data.package_key);
       console.log(
         '[modifyProxyResident] Package lookup result:',
@@ -1545,6 +1620,10 @@ export class ProductService {
       throw new HttpException(response.data.errors[0].message, 400);
     }
 
+    this.invalidateProviderReads(
+      '/residentsubuser/packages',
+      `/residentsubuser/lists?package_key=${data.package_key}`,
+    );
     console.log('[modifyProxyResident] Success');
     return {
       status: 'success',
@@ -1581,6 +1660,10 @@ export class ProductService {
       return { status: 'error', error: response.data.error };
     }
 
+    this.invalidateProviderReads(
+      '/residentsubuser/packages',
+      `/residentsubuser/lists?package_key=${packageKey}`,
+    );
     return { status: 'success' };
   }
 
@@ -1591,21 +1674,34 @@ export class ProductService {
     rotation?: number | undefined,
   ) {
     if (title) {
-      await this.proxySeller.post('/residentsubuser/list/rename', {
+      const response = await this.proxySeller.post('/residentsubuser/list/rename', {
         id: listId,
         package_key: packageKey,
         title: title,
       });
+      if (response.data?.status !== 'success') {
+        throw new HttpException('Unable to rename resident proxy list', 502);
+      }
+      this.invalidateProviderReads(
+        '/residentsubuser/packages',
+        `/residentsubuser/lists?package_key=${packageKey}`,
+      );
     }
 
-    if (rotation) {
-      await this.proxySeller.post('/residentsubuser/list/rotation', {
+    if (rotation !== undefined) {
+      const response = await this.proxySeller.post('/residentsubuser/list/rotation', {
         id: listId,
         package_key: packageKey,
         rotation: rotation,
       });
+      if (response.data?.status !== 'success') {
+        throw new HttpException('Unable to update resident list rotation', 502);
+      }
+      this.invalidateProviderReads(
+        '/residentsubuser/packages',
+        `/residentsubuser/lists?package_key=${packageKey}`,
+      );
     }
-
     return { status: 'success' };
   }
 

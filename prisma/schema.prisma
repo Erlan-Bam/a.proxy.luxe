@@ -95,6 +95,9 @@ model Article {
   images         String[]
   mainImage      String?
   slug           String   @default("")
+  translationId  String?  @unique
+  translation    Article? @relation("ArticleTranslation", fields: [translationId], references: [id], onDelete: SetNull)
+  translatedBy   Article? @relation("ArticleTranslation")
   createdAt      DateTime @default(now())
   updatedAt      DateTime @updatedAt @default(now())
   tags           Tag[]
@@ -126,11 +129,38 @@ model Order {
   proxySellerId String?       @unique
   orderId       String?
   orderNumber   String?
+  residentFulfillment Json?
+  partnerId     String?
+  partnerCommission Decimal?
+  partnerCommissionRecordedAt DateTime?
   end_date      String
   createdAt     DateTime      @default(now())
   updatedAt     DateTime      @updatedAt
 
   @@index([orderNumber])
+}
+
+model ProxyRenewalAttempt {
+  id                  String        @id @default(uuid())
+  sourceOrderId       String
+  activeSourceOrderId String?       @unique
+  userId              String
+  type                Proxy
+  ids                 Json
+  periodId            String
+  requestKey          String
+  amount              Decimal
+  expiresBefore       Json
+  expiresAfter        Json
+  sourceEndDate       String
+  renewalEndDate      String
+  status              PaymentStatus @default(PROCESSING)
+  providerOrderId     String?
+  localOrderId        String?
+  createdAt           DateTime      @default(now())
+  updatedAt           DateTime      @updatedAt
+
+  @@index([sourceOrderId, requestKey, createdAt])
 }
 
 model Payment {

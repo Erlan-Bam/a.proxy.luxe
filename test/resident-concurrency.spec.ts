@@ -18,6 +18,10 @@ if (
 }
 const prisma = new PrismaService({ datasources: { db: { url } } });
 const gib = 1073741824;
+const residentTariffs = [
+  { id: 'resident-1-gb', name: '1 Gb', personal: true },
+  { id: 'resident-3-gb', name: '3 Gb', personal: true },
+];
 const users: string[] = [];
 const coupons: string[] = [];
 
@@ -61,19 +65,32 @@ async function fixture() {
     },
   });
   const api = {
-    get: jest.fn(async (path: string) => ({
-      data: {
-        status: 'success',
-        data:
-          path === '/resident/package'
-            ? {
+    get: jest.fn(async (path: string) => {
+      switch (path) {
+        case '/reference/list/resident':
+          return {
+            data: {
+              status: 'success',
+              data: { items: { tarifs: residentTariffs } },
+            },
+          };
+        case '/resident/package':
+          return {
+            data: {
+              status: 'success',
+              data: {
                 package_key: 'main-never-customer',
                 is_active: true,
                 expired_at: { date: '2030-12-31 23:59:59' },
-              }
-            : [{ ...pkg }],
-      },
-    })),
+              },
+            },
+          };
+        case '/residentsubuser/packages':
+          return { data: { status: 'success', data: [{ ...pkg }] } };
+        default:
+          throw new Error(`Unexpected resident test GET: ${path}`);
+      }
+    }),
     post: jest.fn(async (path: string, body: any): Promise<any> => {
       if (path === '/order/make')
         return {
@@ -101,10 +118,7 @@ async function fixture() {
     (service as any).proxySeller = api;
     jest.spyOn(service, 'getProductReferenceByType').mockResolvedValue({
       status: 'success',
-      tariffs: [
-        { id: 25208, name: '1 Gb', personal: true },
-        { id: 25209, name: '3 Gb', personal: true },
-      ],
+      tariffs: residentTariffs,
     } as any);
     return service;
   };
@@ -422,14 +436,13 @@ it('never reopens PAID when an old worker resumes after losing its session lock'
     .mockImplementation(async (_id, action) => action());
   const entered = deferred(),
     release = deferred();
-  const reference = await f.service.getProductReferenceByType('resident');
-  jest
-    .mocked(f.service.getProductReferenceByType)
-    .mockImplementationOnce(async () => {
-      entered.resolve();
-      await release.promise;
-      return reference;
-    });
+  const get = f.api.get.getMockImplementation()!;
+  f.api.get.mockImplementationOnce(async (path) => {
+    expect(path).toBe('/reference/list/resident');
+    entered.resolve();
+    await release.promise;
+    return get(path);
+  });
   const stale = f.service.finishResidentOrder(order.id, f.user.id);
   await entered.promise;
   try {
@@ -453,14 +466,13 @@ it('fences a different stale order when its worker resumes after the first check
     .mockImplementation(async (_id, action) => action());
   const entered = deferred(),
     release = deferred();
-  const reference = await f.service.getProductReferenceByType('resident');
-  jest
-    .mocked(f.service.getProductReferenceByType)
-    .mockImplementationOnce(async () => {
-      entered.resolve();
-      await release.promise;
-      return reference;
-    });
+  const get = f.api.get.getMockImplementation()!;
+  f.api.get.mockImplementationOnce(async (path) => {
+    expect(path).toBe('/reference/list/resident');
+    entered.resolve();
+    await release.promise;
+    return get(path);
+  });
   const stale = f.service.finishResidentOrder(second.id, f.user.id);
   const outcome = stale.then(
     () => 'purchased',
@@ -536,14 +548,13 @@ it('reserves the last coupon use atomically before either customer purchases at 
   const bothReady = deferred();
   let ready = 0;
   for (const f of [a, b]) {
-    const reference = await f.service.getProductReferenceByType('resident');
-    jest
-      .mocked(f.service.getProductReferenceByType)
-      .mockImplementation(async () => {
-        if (++ready === 2) bothReady.resolve();
-        await bothReady.promise;
-        return reference;
-      });
+    const get = f.api.get.getMockImplementation()!;
+    f.api.get.mockImplementationOnce(async (path) => {
+      expect(path).toBe('/reference/list/resident');
+      if (++ready === 2) bothReady.resolve();
+      await bothReady.promise;
+      return get(path);
+    });
   }
   const results = await Promise.allSettled([
     a.service.finishResidentOrder(ao.id, a.user.id, code),
@@ -686,6 +697,9 @@ it('atomically releases funds and coupon once after a definitive purchase reject
 it('does not create twice when a stale worker overlaps post-create confirmation', async () => {
   const f = await fixture(),
     order = await f.draft();
+  const nextWeek = new Date(Date.now() + 7 * 86_400_000)
+    .toISOString()
+    .slice(0, 10);
   await prisma.order.update({
     where: { id: order.id },
     data: {
@@ -695,7 +709,7 @@ it('does not create twice when a stale worker overlaps post-create confirmation'
         stage: 'purchased',
         baseline: '0',
         target: String(gib),
-        desiredExpiry: '31.10.2026',
+        desiredExpiry: nextWeek,
         charge: '2.4',
         fundsReserved: true,
       },

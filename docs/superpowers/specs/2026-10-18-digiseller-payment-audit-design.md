@@ -1,7 +1,9 @@
 # Digiseller payment-code audit
 
-Status: proposed  
-Date: 2026-10-18  
+Status: proposed
+
+Date: 2026-10-18
+
 Audience: backend, admin-panel, and operations maintainers
 
 ## Problem

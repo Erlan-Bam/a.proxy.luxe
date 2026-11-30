@@ -330,4 +330,3 @@ Only after live verification, push each tested head to `main` as a fast-forward.
 - [ ] **Step 9: Final production and cleanliness check**
 
 Confirm the VPS image tag contains the deployed backend commit, PM2 points at the new admin release, both remote `main` refs equal the deployed commits, feature worktrees show no changes, and rollback artifacts remain available.
-

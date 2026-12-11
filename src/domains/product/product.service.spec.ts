@@ -689,6 +689,47 @@ describe('ProductService.modifyProxyResident', () => {
     return { service, proxySeller };
   }
 
+  it.each(['St.-Petersburg', 'St. Petersburg'])(
+    'sends the current Saint Petersburg region name for %s',
+    async (region) => {
+      const { service, proxySeller } = createService();
+
+      await service.modifyProxyResident({
+        package_key: activePackage.package_key,
+        ports: 1,
+        whitelist: '',
+        title: 'Saint Petersburg',
+        rotation: 0,
+        geo: { country: 'RU', region, city: 'St Petersburg', isp: 'Skynet' },
+      });
+
+      expect(proxySeller.post).toHaveBeenCalledTimes(1);
+      expect(proxySeller.post).toHaveBeenCalledWith(
+        'residentsubuser/list/add',
+        expect.objectContaining({
+          geo: {
+            country: 'RU',
+            region: 'St. Petersburg',
+            city: 'St Petersburg',
+            isp: 'Skynet',
+          },
+        }),
+      );
+    },
+  );
+
+  it('offers the current Saint Petersburg region in the form catalog', async () => {
+    const { service } = createService();
+    const catalog = await service.getGeoReference();
+    const russia = catalog.find(({ code }) => code === 'RU');
+    const region = russia?.regions.find(({ name }) => name === 'St. Petersburg');
+
+    expect(region).toMatchObject({ code: 34844077 });
+    expect(russia?.regions.some(({ name }) => name === 'St.-Petersburg')).toBe(
+      false,
+    );
+  });
+
   it.each([
     ['null rotation from JSON NaN', null],
     ['each_request rotation alias', 'each_request'],

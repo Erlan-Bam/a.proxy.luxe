@@ -1580,7 +1580,13 @@ export class ProductService {
     // Build geo object, only including non-empty fields
     const geo: Record<string, string> = {};
     if (data.geo?.country) geo.country = data.geo.country;
-    if (data.geo?.region) geo.region = data.geo.region;
+    if (data.geo?.region) {
+      const { country, region } = data.geo;
+      geo.region =
+        country === 'RU' && region === 'St.-Petersburg'
+          ? 'St. Petersburg'
+          : region;
+    }
     if (data.geo?.city) geo.city = data.geo.city;
     if (data.geo?.isp) geo.isp = data.geo.isp;
 

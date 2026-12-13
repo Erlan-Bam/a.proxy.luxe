@@ -68,8 +68,12 @@ export class ProductController {
   }
 
   @Post('/modify-proxy/resident')
-  async modifyResidentProxy(@Body() body: ModifyProxyResidentDto) {
-    return await this.productService.modifyProxyResident(body);
+  @UseGuards(AuthGuard('jwt'))
+  async modifyResidentProxy(
+    @Body() body: ModifyProxyResidentDto,
+    @Request() req,
+  ) {
+    return this.productService.modifyProxyResident(body, req.user.id);
   }
 
   @Patch('update-rotation')

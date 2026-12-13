@@ -666,10 +666,18 @@ describe('ProductService.modifyProxyResident', () => {
   };
 
   function createService() {
-    const service = new ProductService(new ConfigService(), {} as any);
+    const service = new ProductService(new ConfigService(), {
+      order: {
+        findFirst: jest.fn().mockResolvedValue({ residentFulfillment: null }),
+      },
+    } as any);
+    jest
+      .spyOn(service, 'withResidentLock')
+      .mockImplementation(async (_userId, action) => action());
     const proxySeller = {
       get: jest.fn().mockResolvedValue({
         data: {
+          status: 'success',
           data: [activePackage],
         },
       }),
@@ -694,14 +702,17 @@ describe('ProductService.modifyProxyResident', () => {
     async (region) => {
       const { service, proxySeller } = createService();
 
-      await service.modifyProxyResident({
-        package_key: activePackage.package_key,
-        ports: 1,
-        whitelist: '',
-        title: 'Saint Petersburg',
-        rotation: 0,
-        geo: { country: 'RU', region, city: 'St Petersburg', isp: 'Skynet' },
-      });
+      await service.modifyProxyResident(
+        {
+          package_key: activePackage.package_key,
+          ports: 1,
+          whitelist: '',
+          title: 'Saint Petersburg',
+          rotation: 0,
+          geo: { country: 'RU', region, city: 'St Petersburg', isp: 'Skynet' },
+        },
+        'owner',
+      );
 
       expect(proxySeller.post).toHaveBeenCalledTimes(1);
       expect(proxySeller.post).toHaveBeenCalledWith(
@@ -714,6 +725,7 @@ describe('ProductService.modifyProxyResident', () => {
             isp: 'Skynet',
           },
         }),
+        expect.any(Object),
       );
     },
   );
@@ -738,20 +750,24 @@ describe('ProductService.modifyProxyResident', () => {
     async (_name, rotation) => {
       const { service, proxySeller } = createService();
 
-      await service.modifyProxyResident({
-        package_key: activePackage.package_key,
-        ports: 1,
-        whitelist: '',
-        title: 'avitoria',
-        rotation,
-        geo: { country: 'RU' },
-      } as any);
+      await service.modifyProxyResident(
+        {
+          package_key: activePackage.package_key,
+          ports: 1,
+          whitelist: '',
+          title: 'avitoria',
+          rotation,
+          geo: { country: 'RU' },
+        } as any,
+        'owner',
+      );
 
       expect(proxySeller.post).toHaveBeenCalledWith(
         'residentsubuser/list/add',
         expect.objectContaining({
           rotation: 0,
         }),
+        expect.any(Object),
       );
     },
   );

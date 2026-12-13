@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import axios, { Axios } from 'axios';
 import { ConfigService } from '@nestjs/config';
 import {
+  parseResidentDate,
   ResidentProvisioner,
   ResidentCheckpoint,
 } from './resident-provisioner';
@@ -14,7 +15,7 @@ import {
 } from './rdo/response.dto';
 import { CalcRequestDTO, CalcResidentRequestDTO } from './dto/request.dto';
 import { ActiveProxy, ActiveProxyType } from './rdo/get-active-proxy.rdo';
-import { Proxy, Prisma } from '@prisma/client';
+import { Order, Proxy, Prisma } from '@prisma/client';
 import { OrderInfo } from './dto/order.dto';
 import { PrismaService } from '../v1/shared/prisma.service';
 import geoReference = require('../../data/geo.json');
@@ -30,6 +31,15 @@ import {
   ProviderReadCache,
   ProviderReadCachePolicy,
 } from './provider-read-cache';
+
+type ResidentPackage = {
+  package_key: string;
+  is_active: boolean;
+  is_link_date: boolean;
+  traffic_limit: string;
+  traffic_left: string;
+  expired_at: unknown;
+};
 
 const PROVIDER_LIST_CACHE: ProviderReadCachePolicy = {
   ttlMs: 20 * 1000,
@@ -1536,47 +1546,181 @@ export class ProductService {
       );
     });
   }
-  async modifyProxyResident(data: ModifyProxyResidentDto) {
-    console.log('[modifyProxyResident] Called with:', JSON.stringify(data));
 
-    // Check package status before attempting to create
-    try {
-      const packagesResp = await this.getProviderData<any>(
-        '/residentsubuser/packages',
-        PROVIDER_LIST_CACHE,
-      );
-      const packages = packagesResp.data || [];
-      const pkg = packages.find((p: any) => p.package_key === data.package_key);
-      console.log(
-        '[modifyProxyResident] Package lookup result:',
-        JSON.stringify(pkg),
-      );
-      if (!pkg) {
-        console.error(
-          `[modifyProxyResident] Package ${data.package_key} NOT FOUND in ProxySeller`,
-        );
-        throw new HttpException('Package not found', 400);
-      }
-      if (!pkg.is_active) {
-        console.error(
-          `[modifyProxyResident] Package ${data.package_key} is INACTIVE. expired_at: ${JSON.stringify(pkg.expired_at)}, traffic_left: ${pkg.traffic_left}`,
-        );
+  async modifyProxyResident(data: ModifyProxyResidentDto, userId: string) {
+    if (!userId || !data.package_key) {
+      throw new HttpException('Resident package not found', 403);
+    }
+    return this.withResidentLock(userId, async () => {
+      const order = await this.prisma.order.findFirst({
+        where: {
+          userId,
+          status: 'PAID',
+          type: 'resident',
+          proxySellerId: data.package_key,
+        },
+        select: { id: true, end_date: true, residentFulfillment: true },
+      });
+      if (!order) throw new HttpException('Resident package not found', 403);
+
+      const key = data.package_key;
+      const body = this.residentListBody(data);
+      const submit = async () =>
+        (
+          await this.proxySeller.post('residentsubuser/list/add', body, {
+            timeout: 20000,
+          })
+        ).data;
+      try {
+        const pkg = await this.readResidentPackageForCreate(key);
+        if (!pkg.is_active) {
+          await this.restorePaidResidentPackage(userId, order, pkg);
+        }
+        let result = await submit();
+        // Only a definitive rejection is safe to replay. A timeout can hide a created list.
+        if (
+          pkg.is_active &&
+          result?.status === 'error' &&
+          result.data === null &&
+          result.errors?.length === 1 &&
+          result.errors[0]?.code === 0 &&
+          result.errors[0]?.message === 'Package not active'
+        ) {
+          const current = await this.readResidentPackageForCreate(key);
+          if (!current.is_active) {
+            await this.restorePaidResidentPackage(userId, order, current);
+            result = await submit();
+          }
+        }
+        if (result?.status === 'error') {
+          throw new HttpException(
+            result.errors?.[0]?.message || 'Resident list rejected',
+            400,
+          );
+        }
+        if (result?.status !== 'success' || !result.data?.id) {
+          throw new HttpException('Resident list creation not confirmed', 502);
+        }
+        console.log('[modifyProxyResident] List created', {
+          orderId: order.id,
+          listId: result.data.id,
+        });
+        return { status: 'success' };
+      } catch (error) {
+        console.warn('[modifyProxyResident] List creation failed', {
+          orderId: order.id,
+          status: error instanceof HttpException ? error.getStatus() : 502,
+          providerStatus: axios.isAxiosError(error)
+            ? error.response?.status
+            : undefined,
+        });
+        if (error instanceof HttpException) throw error;
         throw new HttpException(
-          'Package is not active. Please contact support.',
-          400,
+          'Unable to confirm resident list creation',
+          502,
+        );
+      } finally {
+        this.invalidateProviderReads(
+          '/residentsubuser/packages',
+          `/residentsubuser/lists?package_key=${key}`,
         );
       }
-      console.log(
-        `[modifyProxyResident] Package is active. expired_at: ${JSON.stringify(pkg.expired_at)}, traffic_left: ${pkg.traffic_left}`,
-      );
-    } catch (error) {
-      if (error instanceof HttpException) throw error;
-      console.error(
-        '[modifyProxyResident] Error checking package status:',
-        error.message,
+    });
+  }
+
+  // A cached status is suitable for display, never for deciding to reactivate.
+  private async readResidentPackageForCreate(
+    key: string,
+  ): Promise<ResidentPackage> {
+    const { data } = await this.proxySeller.get('/residentsubuser/packages', {
+      timeout: 20000,
+    });
+    if (data?.status !== 'success' || !Array.isArray(data.data)) {
+      throw new HttpException('Resident packages unavailable', 502);
+    }
+    const pkg = data.data.find((item) => item?.package_key === key);
+    if (!pkg) throw new HttpException('Package not found', 400);
+    if (typeof pkg.is_active !== 'boolean') {
+      throw new HttpException('Resident package status unavailable', 502);
+    }
+    return pkg;
+  }
+
+  private async restorePaidResidentPackage(
+    userId: string,
+    order: Pick<Order, 'id' | 'end_date' | 'residentFulfillment'>,
+    pkg: ResidentPackage,
+  ) {
+    const checkpoint =
+      order.residentFulfillment as unknown as ResidentCheckpoint | null;
+    const expiry = parseResidentDate(pkg.expired_at).getTime();
+    const left = Number(pkg.traffic_left);
+    const limit = Number(pkg.traffic_limit);
+    if (
+      checkpoint?.stage !== 'applied' ||
+      checkpoint.fundsCaptured !== true ||
+      checkpoint.packageKey !== pkg.package_key ||
+      checkpoint.target !== pkg.traffic_limit ||
+      checkpoint.expiry !== order.end_date ||
+      parseResidentDate(order.end_date).getTime() !== expiry ||
+      expiry + 86400000 <= Date.now() ||
+      pkg.is_link_date !== false ||
+      !Number.isSafeInteger(limit) ||
+      !Number.isSafeInteger(left) ||
+      left <= 0 ||
+      left > limit
+    ) {
+      throw new HttpException(
+        'Package is not active. Please contact support.',
+        400,
       );
     }
+    if (await this.getPendingResidentOrder(userId)) {
+      throw new HttpException('Resident order is already being processed', 409);
+    }
+    const { data: parent } = await this.proxySeller.get('/resident/package', {
+      timeout: 20000,
+    });
+    if (
+      parent?.status !== 'success' ||
+      parent.data?.is_active !== true ||
+      !parent.data.package_key ||
+      parent.data.package_key === pkg.package_key ||
+      !(Number(parent.data.traffic_left) > 0) ||
+      parseResidentDate(parent.data.expired_at).getTime() < expiry
+    ) {
+      throw new HttpException('Resident main package unavailable', 502);
+    }
 
+    // Preserve the existing quota, expiry and rotation. Never purchase or renew here.
+    const { data } = await this.proxySeller.post(
+      '/residentsubuser/update',
+      { package_key: pkg.package_key, is_active: true },
+      { timeout: 20000 },
+    );
+    if (
+      data?.status !== 'success' ||
+      data.data?.package_key !== pkg.package_key ||
+      data.data.is_active !== true
+    ) {
+      throw new HttpException('Resident activation not confirmed', 502);
+    }
+    const confirmed = await this.readResidentPackageForCreate(pkg.package_key);
+    if (
+      !confirmed.is_active ||
+      confirmed.is_link_date !== pkg.is_link_date ||
+      confirmed.traffic_limit !== pkg.traffic_limit ||
+      !(Number(confirmed.traffic_left) > 0) ||
+      parseResidentDate(confirmed.expired_at).getTime() !== expiry
+    ) {
+      throw new HttpException('Resident activation not confirmed', 502);
+    }
+    console.log('[modifyProxyResident] Restored paid package', {
+      orderId: order.id,
+    });
+  }
+
+  private residentListBody(data: ModifyProxyResidentDto) {
     // Build geo object, only including non-empty fields
     const geo: Record<string, string> = {};
     if (data.geo?.country) geo.country = data.geo.country;
@@ -1604,36 +1748,7 @@ export class ProductService {
     if (Object.keys(geo).length > 0) {
       requestBody.geo = geo;
     }
-
-    console.log(
-      '[modifyProxyResident] Sending to ProxySeller:',
-      JSON.stringify(requestBody),
-    );
-    const response = await this.proxySeller.post(
-      'residentsubuser/list/add',
-      requestBody,
-    );
-    console.log(
-      '[modifyProxyResident] ProxySeller response:',
-      JSON.stringify(response.data),
-    );
-
-    if (response.data.status !== 'success') {
-      console.error(
-        '[modifyProxyResident] ProxySeller error:',
-        JSON.stringify(response.data),
-      );
-      throw new HttpException(response.data.errors[0].message, 400);
-    }
-
-    this.invalidateProviderReads(
-      '/residentsubuser/packages',
-      `/residentsubuser/lists?package_key=${data.package_key}`,
-    );
-    console.log('[modifyProxyResident] Success');
-    return {
-      status: 'success',
-    };
+    return requestBody;
   }
 
   private normalizeResidentRotation(

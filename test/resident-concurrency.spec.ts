@@ -81,6 +81,7 @@ async function fixture() {
               data: {
                 package_key: 'main-never-customer',
                 is_active: true,
+                traffic_left: String(10 * gib),
                 expired_at: { date: '2030-12-31 23:59:59' },
               },
             },
@@ -209,6 +210,60 @@ it('returns one checkout for duplicate draft creation', async () => {
       where: { userId: f.user.id, status: 'PENDING' },
     }),
   ).toBe(1);
+});
+
+it('serializes list recovery across workers without charging for a second allocation', async () => {
+  const f = await fixture();
+  const order = await f.draft();
+  await f.service.finishResidentOrder(order.id, f.user.id);
+  const allocation = await prisma.order.findUniqueOrThrow({
+    where: { id: order.id },
+  });
+  const balance = await f.balance();
+  Object.assign(f.pkg, {
+    is_active: false,
+    is_link_date: false,
+    traffic_left: String(2 * gib),
+  });
+  const input = {
+    package_key: f.pkg.package_key,
+    ports: 880,
+    title: '452',
+    rotation: -1,
+    geo: { country: 'US' },
+    whitelist: '',
+  };
+  const entered = deferred(),
+    release = deferred();
+  f.api.post.mockClear().mockImplementation(async (path, body) => {
+    if (path === '/residentsubuser/update') {
+      entered.resolve();
+      await release.promise;
+      Object.assign(f.pkg, body);
+      return { data: { status: 'success', data: { ...f.pkg } } };
+    }
+    if (path === 'residentsubuser/list/add')
+      return { data: { status: 'success', data: { id: 123 } } };
+    throw new Error('Unexpected provider write');
+  });
+  const request = f.service.modifyProxyResident(input, f.user.id);
+  await Promise.race([entered.promise, request]);
+  try {
+    await expect(
+      f.product().modifyProxyResident(input, f.user.id),
+    ).rejects.toMatchObject({ status: 409 });
+  } finally {
+    release.resolve();
+  }
+  await expect(request).resolves.toMatchObject({ status: 'success' });
+  expect(f.api.post.mock.calls.map(([path]) => path)).toEqual([
+    '/residentsubuser/update',
+    'residentsubuser/list/add',
+  ]);
+  expect(await f.balance()).toBe(balance);
+  expect(
+    await prisma.order.findUniqueOrThrow({ where: { id: order.id } }),
+  ).toEqual(allocation);
 });
 
 it('serializes distinct orders across service instances and rejects the stale second draft', async () => {
